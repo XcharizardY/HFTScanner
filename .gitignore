@@ -1,0 +1,29 @@
+# Build output
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.vcxproj*
+*.sln
+
+# Secrets -- never commit real credentials. main.cpp reads these from
+# environment variables (see .env.example); if you ever create a real
+# .env file for local convenience, it's excluded here so it can't be
+# accidentally committed or synced.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Captured market data (HFT_RECORD_PATH output) -- large binary files,
+# not source.
+*.hftcap
+
+# Editor/OS noise
+.vs/
+.vscode/
+*.user
+Thumbs.db
+.DS_Store
