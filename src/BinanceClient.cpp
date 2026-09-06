@@ -39,15 +39,15 @@ std::string extractSymbol(const std::string& stream_path) {
 } // namespace
 
 BinanceClient::BinanceClient(std::string symbol,
-                              moodycamel::ConcurrentQueue<MarketEvent>& out_queue,
-                              std::shared_ptr<FrameRecorder> recorder,
-                              bool use_testnet)
+                             moodycamel::ConcurrentQueue<MarketEvent>& out_queue,
+                             std::shared_ptr<FrameRecorder> recorder,
+                             bool use_testnet)
     : ExchangeClient(ExchangeId::Binance,
-                      use_testnet ? "stream.testnet.binance.vision" : "stream.binance.com",
-                      use_testnet ? "443" : "9443",
-                      "/ws/" + symbol,
-                      out_queue,
-                      std::move(recorder)),
+                     use_testnet ? "stream.testnet.binance.vision" : "stream.binance.com",
+                     use_testnet ? "443" : "9443",
+                     "/ws/" + symbol,
+                     out_queue,
+                     std::move(recorder)),
       symbol_upper_(extractSymbol(symbol)),
       use_testnet_(use_testnet) {
     if (use_testnet_) {
@@ -80,7 +80,6 @@ void BinanceClient::fetchSnapshotAsync() {
     // by isStopping() so this doesn't retry forever into a shutdown.
     std::thread([this] {
         ReconnectBackoff backoff(std::chrono::milliseconds(500), std::chrono::seconds(30));
-
         while (!isStopping()) {
             bool success = false;
             try {
@@ -89,12 +88,10 @@ void BinanceClient::fetchSnapshotAsync() {
                 tcp::resolver resolver(ioc);
                 beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
 
-                if (!SSL_set_tlsext_host_name(stream.native_handle(),
-                                              use_testnet_ ? "testnet.binance.vision"
-                                                            : "api.binance.com")) {
+                std::string rest_host = use_testnet_ ? "testnet.binance.vision" : "api.binance.com";
+                if (!SSL_set_tlsext_host_name(stream.native_handle(), rest_host.c_str())) {
                     spdlog::error("[binance-rest] SSL SNI setup failed");
                 } else {
-                    std::string rest_host = use_testnet_ ? "testnet.binance.vision" : "api.binance.com";
                     auto const results = resolver.resolve(rest_host, "443");
                     beast::get_lowest_layer(stream).connect(results);
                     stream.handshake(ssl::stream_base::client);
@@ -103,6 +100,7 @@ void BinanceClient::fetchSnapshotAsync() {
                     http::request<http::string_body> req{http::verb::get, target, 11};
                     req.set(http::field::host, rest_host);
                     req.set(http::field::user_agent, "hft-scanner/0.1");
+
                     http::write(stream, req);
 
                     beast::flat_buffer buffer;
@@ -115,8 +113,8 @@ void BinanceClient::fetchSnapshotAsync() {
                         // non-200 is handled the same way: back off and
                         // try again rather than leaving the book stuck.
                         spdlog::error("[binance-rest] depth snapshot request failed: {} -- "
-                                     "will retry",
-                                     res.result_int());
+                                      "will retry",
+                                      res.result_int());
                     } else {
                         simdjson::padded_string padded(res.body());
                         simdjson::ondemand::parser parser;
@@ -134,6 +132,7 @@ void BinanceClient::fetchSnapshotAsync() {
                             double size = parseDouble((*it).get_string().value());
                             snapshot->bids.push_back(BookLevel{price, size});
                         }
+
                         for (auto entry : doc["asks"]) {
                             auto arr = entry.get_array();
                             auto it = arr.begin();
@@ -151,7 +150,6 @@ void BinanceClient::fetchSnapshotAsync() {
                         pushSnapshot(std::move(snapshot));
                         success = true;
                     }
-
                     beast::error_code ec;
                     stream.shutdown(ec); // ignore shutdown errors, response already consumed
                 }

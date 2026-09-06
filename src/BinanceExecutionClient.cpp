@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <iomanip>
 #include <map>
 #include <random>
 #include <sstream>
@@ -12,6 +13,7 @@
 
 #include "Signing.hpp"
 #include "FastParse.hpp"
+#include "BinanceOrderParsing.hpp"
 
 namespace hft {
 
@@ -25,16 +27,6 @@ std::string generateRequestId() {
     std::ostringstream oss;
     oss << std::hex << rng() << "-" << counter.fetch_add(1, std::memory_order_relaxed);
     return oss.str();
-}
-
-OrderState mapBinanceStatus(std::string_view status) {
-    if (status == "NEW") return OrderState::Acknowledged;
-    if (status == "PARTIALLY_FILLED") return OrderState::PartiallyFilled;
-    if (status == "FILLED") return OrderState::Filled;
-    if (status == "REJECTED") return OrderState::Rejected;
-    if (status == "CANCELED") return OrderState::Canceled;
-    if (status == "EXPIRED" || status == "EXPIRED_IN_MATCH") return OrderState::Expired;
-    return OrderState::Unknown;
 }
 
 } // namespace
@@ -143,13 +135,29 @@ bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id
             std::chrono::system_clock::now().time_since_epoch())
             .count());
 
+    // Binance's quantity regex rejects scientific notation, which is what
+    // operator<< on a raw double defaults to for small magnitudes (e.g.
+    // 0.00001 -> "1e-05"). Format once, here, to a fixed-notation string
+    // and use THIS SAME STRING for both the signature payload below and
+    // the JSON body -- using two different representations (as a prior
+    // version of this function did: std::to_string() for the signature,
+    // raw stream insertion for the JSON) doesn't just risk the regex
+    // rejection, it risks the signature being computed over a different
+    // string than what's actually sent, which Binance would reject as an
+    // invalid signature regardless of the quantity's formatting.
+    std::ostringstream qty_ss;
+    qty_ss << std::fixed << std::setprecision(8) << quantity;
+    std::string qty_str = qty_ss.str();
+    qty_str.erase(qty_str.find_last_not_of('0') + 1, std::string::npos);
+    if (!qty_str.empty() && qty_str.back() == '.') qty_str.pop_back();
+
     // Params sorted alphabetically by key -- required for the signature
     // payload per Binance's documented HMAC scheme.
     std::map<std::string, std::string> params;
     params["apiKey"] = api_key_;
     params["newClientOrderId"] = client_order_id;
     params["newOrderRespType"] = "FULL"; // synchronous fill info, see header comment
-    params["quantity"] = std::to_string(quantity);
+    params["quantity"] = qty_str;
     params["side"] = (side == OrderSide::Buy) ? "BUY" : "SELL";
     params["symbol"] = symbol;
     params["timestamp"] = std::to_string(timestamp_ms);
@@ -175,7 +183,7 @@ bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id
          << R"("apiKey":")" << api_key_ << R"(",)"
          << R"("newClientOrderId":")" << client_order_id << R"(",)"
          << R"("newOrderRespType":"FULL",)"
-         << R"("quantity":)" << quantity << ","
+         << R"("quantity":")" << qty_str << R"(",)"
          << R"("side":")" << params["side"] << R"(",)"
          << R"("symbol":")" << symbol << R"(",)"
          << R"("timestamp":)" << timestamp_ms << ","
@@ -219,11 +227,10 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
                     std::chrono::system_clock::now().time_since_epoch())
                     .count());
 
-            // Same alphabetical-sort-then-HMAC scheme as placeMarketOrder --
-            // GET /api/v3/order is a standard signed Binance REST endpoint,
-            // documented as sharing the WS API's query/fill shape.
+            // GET /api/v3/order is a signed REST endpoint. Unlike the
+            // WebSocket API, REST receives the API key in X-MBX-APIKEY, not
+            // as a query parameter (and therefore not in the HMAC payload).
             std::map<std::string, std::string> params;
-            params["apiKey"] = api_key_;
             params["origClientOrderId"] = client_order_id;
             params["symbol"] = symbol;
             params["timestamp"] = std::to_string(timestamp_ms);
@@ -241,6 +248,7 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
             http::request<http::string_body> req{http::verb::get, target, 11};
             req.set(http::field::host, rest_host);
             req.set(http::field::user_agent, "hft-scanner-exec/0.1");
+            req.set("X-MBX-APIKEY", api_key_);
             http::write(stream, req);
 
             beast::flat_buffer buf;
@@ -271,21 +279,24 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
                 return;
             }
 
-            std::string_view status_str;
-            doc["status"].get(status_str);
-            OrderState state = mapBinanceStatus(status_str);
-
-            double executed_qty = 0.0;
-            doc["executedQty"].get(executed_qty);
-            double cumm_quote = 0.0;
-            doc["cummulativeQuoteQty"].get(cumm_quote);
-            double avg_price = (executed_qty > 0.0) ? cumm_quote / executed_qty : 0.0;
+            // Binance returns decimal response fields (executedQty,
+            // cummulativeQuoteQty) as JSON STRINGS, not numbers -- see
+            // BinanceOrderParsing.hpp for the full explanation and the
+            // live bug this used to cause. Delegates to the same shared
+            // extraction logic parseMessage() uses below, so this can
+            // never drift out of sync with that path again. Deliberately
+            // the ONLY place this reads "status" off `doc` -- reading it
+            // twice (once here, once inside the shared helper) would risk
+            // relying on simdjson's on-demand parser supporting a second
+            // read of an already-consumed field, which isn't worth betting
+            // on when just not doing that is free.
+            auto fill = extractBinanceOrderFillFields(doc);
 
             spdlog::warn("[binance-exec] reconciliation: {} resolved to {} (executedQty={}) -- "
                          "ack/fill was likely dropped, not the order",
-                         client_order_id, hft::toString(state), executed_qty);
-            pushEvent(OrderEvent{client_order_id, ExchangeId::Binance, state, executed_qty,
-                                  avg_price, ""});
+                         client_order_id, hft::toString(fill.state), fill.executed_qty);
+            pushEvent(OrderEvent{client_order_id, ExchangeId::Binance, fill.state,
+                                  fill.executed_qty, fill.avg_price, ""});
         } catch (const std::exception& e) {
             spdlog::error("[binance-exec] reconciliation query for {} threw: {} -- inconclusive, "
                          "ExecutionEngine's secondary timeout will escalate",
@@ -418,17 +429,21 @@ void BinanceExecutionClient::parseMessage(std::string_view payload) {
     }
     if (client_order_id.empty()) return;
 
-    std::string_view status_str;
-    result["status"].get(status_str);
-    OrderState state = mapBinanceStatus(status_str);
+    // Same JSON-string-not-number issue noted in BinanceOrderParsing.hpp.
+    // This is the path that actually produced the "Filled,
+    // filled_qty_delta=0, fill_price=0" symptom seen in testnet:
+    // order.place's own response goes through here, not through
+    // queryOrderStatusAsync() (that's only the stuck-leg reconciliation
+    // fallback). Shares the same extraction logic as that path now, via
+    // extractBinanceOrderFillFields(), so the two can't silently diverge
+    // again the way they did before this bug was found. Deliberately the
+    // ONLY place this reads "status" off `result` -- see the analogous
+    // comment in queryOrderStatusAsync() for why not reading it twice
+    // matters here.
+    auto fill = extractBinanceOrderFillFields(result);
 
-    double executed_qty = 0.0;
-    result["executedQty"].get(executed_qty);
-    double cumm_quote = 0.0;
-    result["cummulativeQuoteQty"].get(cumm_quote);
-    double avg_price = (executed_qty > 0.0) ? cumm_quote / executed_qty : 0.0;
-
-    pushEvent(OrderEvent{client_order_id, ExchangeId::Binance, state, executed_qty, avg_price, ""});
+    pushEvent(OrderEvent{client_order_id, ExchangeId::Binance, fill.state, fill.executed_qty,
+                          fill.avg_price, ""});
 }
 
 } // namespace hft

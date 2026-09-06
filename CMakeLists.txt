@@ -27,9 +27,7 @@ find_package(Threads REQUIRED)
 # simdjson - fast SIMD JSON parsing for order book deltas
 FetchContent_Declare(
     simdjson
-    GIT_REPOSITORY https://github.com/simdjson/simdjson.git
-    GIT_TAG v3.10.1
-    GIT_SHALLOW TRUE
+    URL https://github.com/simdjson/simdjson/archive/refs/tags/v3.10.1.zip
 )
 FetchContent_MakeAvailable(simdjson)
 
@@ -72,7 +70,9 @@ add_executable(hft_scanner
     src/Signing.cpp
     src/ExecutionEngine.cpp
     src/BinanceExecutionClient.cpp
+    src/BinanceOrderParsing.cpp
     src/KrakenExecutionClient.cpp
+    src/KrakenOrderParsing.cpp
 )
 
 target_include_directories(hft_scanner PRIVATE include)
@@ -181,3 +181,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(inventory_manager_test PRIVATE -O2 -Wall -Wextra)
 endif()
 add_test(NAME inventory_manager_test COMMAND inventory_manager_test)
+
+add_executable(binance_order_parsing_test
+    tests/binance_order_parsing_test.cpp
+    src/BinanceOrderParsing.cpp
+)
+target_include_directories(binance_order_parsing_test PRIVATE include)
+target_link_libraries(binance_order_parsing_test PRIVATE simdjson)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(binance_order_parsing_test PRIVATE -O2 -Wall -Wextra)
+endif()
+add_test(NAME binance_order_parsing_test COMMAND binance_order_parsing_test)
+
+add_executable(kraken_order_parsing_test
+    tests/kraken_order_parsing_test.cpp
+    src/KrakenOrderParsing.cpp
+)
+target_include_directories(kraken_order_parsing_test PRIVATE include)
+target_link_libraries(kraken_order_parsing_test PRIVATE simdjson)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(kraken_order_parsing_test PRIVATE -O2 -Wall -Wextra)
+endif()
+add_test(NAME kraken_order_parsing_test COMMAND kraken_order_parsing_test)

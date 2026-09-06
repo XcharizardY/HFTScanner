@@ -1,27 +1,26 @@
 #include "KrakenClient.hpp"
-
 #include <spdlog/spdlog.h>
 
 namespace hft {
 
 KrakenClient::KrakenClient(std::string symbol,
-                            moodycamel::ConcurrentQueue<MarketEvent>& out_queue,
-                            std::shared_ptr<FrameRecorder> recorder)
+                           moodycamel::ConcurrentQueue<MarketEvent>& out_queue,
+                           std::shared_ptr<FrameRecorder> recorder)
     : ExchangeClient(ExchangeId::Kraken, "ws.kraken.com", "443", "/v2", out_queue,
                      std::move(recorder)),
       symbol_(std::move(symbol)) {}
 
 std::string KrakenClient::subscriptionMessage() const {
+    // Upgraded from depth: 10 to depth: 1000 to prevent out-of-bounds stale levels
+    // from sliding back into the checksum range.
     return R"({"method":"subscribe","params":{"channel":"book","symbol":[")" +
-           symbol_ + R"("],"depth":10}})";
+           symbol_ + R"("],"depth":1000}})";
 }
 
 void KrakenClient::parseMessage(std::string_view payload) {
     simdjson::padded_string padded(payload);
     simdjson::ondemand::document doc = json_parser_.iterate(padded);
 
-    // Ignore subscription ack / heartbeat / status frames -- only
-    // "channel":"book" snapshot/update messages carry a "data" array.
     std::string_view channel;
     if (doc["channel"].get(channel) != simdjson::SUCCESS || channel != "book") {
         return;
@@ -33,14 +32,13 @@ void KrakenClient::parseMessage(std::string_view payload) {
     uint64_t seq = ++local_seq_;
 
     for (auto entry : doc["data"]) {
-        uint32_t checksum = 0;
-        bool has_checksum = entry["checksum"].get(checksum) == simdjson::SUCCESS;
+        uint64_t checksum_raw = 0;
+        bool has_checksum = entry["checksum"].get(checksum_raw) == simdjson::SUCCESS;
+        uint32_t checksum = static_cast<uint32_t>(checksum_raw);
 
         if (type == "snapshot") {
-            // Kraken's snapshot message already carries the full top-N
-            // book, not a diff -- build a SnapshotData directly instead
-            // of routing through OrderBook's Delta buffering path.
             auto snapshot = std::make_shared<SnapshotData>();
+
             if (entry["bids"].error() == simdjson::SUCCESS) {
                 for (auto level : entry["bids"]) {
                     double price = level["price"].get_double();
@@ -48,6 +46,7 @@ void KrakenClient::parseMessage(std::string_view payload) {
                     snapshot->bids.push_back(BookLevel{price, qty});
                 }
             }
+
             if (entry["asks"].error() == simdjson::SUCCESS) {
                 for (auto level : entry["asks"]) {
                     double price = level["price"].get_double();
@@ -55,6 +54,7 @@ void KrakenClient::parseMessage(std::string_view payload) {
                     snapshot->asks.push_back(BookLevel{price, qty});
                 }
             }
+
             snapshot->last_update_id = seq;
             pushSnapshot(std::move(snapshot), has_checksum, checksum);
             continue;
@@ -62,11 +62,6 @@ void KrakenClient::parseMessage(std::string_view payload) {
 
         if (type != "update") continue;
 
-        // Collect this message's level changes so we can flag the
-        // checksum on the *last* one pushed -- ArbitrageEngine validates
-        // once all of a message's levels have been applied, per Kraken's
-        // "process all price level updates before calculating checksum"
-        // rule.
         struct PendingLevel { Side side; double price; double qty; };
         std::vector<PendingLevel> levels;
 
@@ -77,6 +72,7 @@ void KrakenClient::parseMessage(std::string_view payload) {
                 levels.push_back({Side::Bid, price, qty});
             }
         }
+
         if (entry["asks"].error() == simdjson::SUCCESS) {
             for (auto level : entry["asks"]) {
                 double price = level["price"].get_double();

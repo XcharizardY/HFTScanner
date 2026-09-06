@@ -85,7 +85,16 @@ public:
     // Computes the checksum of the current top-10 bids/asks, for
     // exchanges (Kraken) that ship one to validate against. See
     // KrakenChecksum.hpp for the algorithm. Returns std::nullopt if the
-    // book doesn't have at least one level on each side yet.
+    // book doesn't have at least 10 levels on EACH side yet -- Kraken's
+    // checksum always reflects their full top-10 on both sides, so
+    // checksumming a partially-populated local book (e.g. momentarily
+    // right after a fresh sync, before enough levels have arrived) isn't
+    // a meaningful desync signal at all: it's comparing a checksum over
+    // fewer levels against one computed over exactly 10+10, which is
+    // guaranteed to mismatch regardless of whether the book is actually
+    // correct. A prior version of this check only required non-empty
+    // (count != 0), which could produce exactly that kind of false-positive
+    // mismatch immediately after connecting -- see README's checksum notes.
     std::optional<uint32_t> computeChecksum(int price_decimals, int qty_decimals) const;
 
     // Wipes all state back to Disconnected. Call after needsResync() is

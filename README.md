@@ -105,6 +105,19 @@ fallback default baked into `TradingRules` itself -- but they're no longer
 the active source of truth, which is what actually matters for scaling
 beyond this scaffold's single hardcoded pair.
 
+**Full-depth guard:** `OrderBook::computeChecksum()` requires at least 10
+levels on *each* side before attempting validation, not merely a
+non-empty book. Kraken's checksum always reflects their full top-10 on
+both sides; checksumming a locally-thinner book (plausible momentarily
+right after a fresh sync, before enough levels have arrived) isn't a
+desync signal at all -- it's guaranteed to mismatch regardless of whether
+the book is actually correct, since it's comparing a checksum over fewer
+levels against one computed over exactly 10+10. An earlier version of
+this guard only checked for non-zero counts, which could produce exactly
+that kind of false-positive mismatch immediately after connecting.
+`tests/order_book_test.cpp`'s `testChecksumRequiresFullDepth()` covers
+this directly.
+
 ## Build
 
 Dependencies pulled automatically via `FetchContent`: simdjson,

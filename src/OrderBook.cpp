@@ -1,10 +1,7 @@
 #include "OrderBook.hpp"
-
 #include <spdlog/spdlog.h>
-
 #include <algorithm>
 #include <cmath>
-
 #include "KrakenChecksum.hpp"
 
 namespace hft {
@@ -20,10 +17,12 @@ void OrderBook::applyLevelTo(std::array<BookLevel, kMaxLevels>& levels, size_t& 
                              bool descending, double price, double size) {
     const auto begin = levels.begin();
     const auto end = begin + static_cast<std::ptrdiff_t>(count);
+
     const auto pos_it = std::lower_bound(begin, end, price,
         [descending](const BookLevel& level, double target) {
             return descending ? level.price > target : level.price < target;
         });
+
     const size_t pos = static_cast<size_t>(pos_it - begin);
     const bool exists = pos < count && levels[pos].price == price;
 
@@ -34,13 +33,12 @@ void OrderBook::applyLevelTo(std::array<BookLevel, kMaxLevels>& levels, size_t& 
         --count;
         return;
     }
+
     if (exists) {
         levels[pos].size = size;
         return;
     }
 
-    // A level outside the retained depth cannot influence the current best
-    // quote. It is restored by the next snapshot if it becomes relevant.
     if (count == kMaxLevels && pos == count) return;
 
     const size_t new_count = std::min(count + 1, kMaxLevels);
@@ -49,6 +47,7 @@ void OrderBook::applyLevelTo(std::array<BookLevel, kMaxLevels>& levels, size_t& 
                            begin + static_cast<std::ptrdiff_t>(new_count - 1),
                            begin + static_cast<std::ptrdiff_t>(new_count));
     }
+
     levels[pos] = BookLevel{price, size};
     count = new_count;
 }
@@ -64,6 +63,7 @@ void OrderBook::applyLevel(Side side, double price, double size) {
 void OrderBook::applyDelta(Side side, double price, double size,
                            uint64_t first_update_id, uint64_t final_update_id) {
     SyncState s = state_.load(std::memory_order_relaxed);
+
     if (s == SyncState::Disconnected) {
         state_.store(SyncState::Buffering, std::memory_order_relaxed);
         s = SyncState::Buffering;
@@ -81,19 +81,30 @@ void OrderBook::applyDelta(Side side, double price, double size,
         return;
     }
 
-    if (final_update_id != last_final_update_id_ &&
-        first_update_id != last_final_update_id_ + 1) {
-        spdlog::warn("[{}] sequence gap detected: expected first_update_id={}, got {} -- "
-                     "flagging for resync", symbol_, last_final_update_id_ + 1, first_update_id);
-        needs_resync_.store(true, std::memory_order_relaxed);
-        return;
+    // One exchange delta message may contain many price levels.  The
+    // network clients emit one MarketEvent per level, so all of those
+    // events carry the same U/u pair.  Validate continuity only when a
+    // new message arrives, but apply every level in that message.
+    if (final_update_id < last_final_update_id_) {
+        return; // Stale message from before the last processed message.
     }
+
+    if (final_update_id > last_final_update_id_) {
+        if (first_update_id > last_final_update_id_ + 1) {
+            spdlog::warn("[{}] sequence gap detected: expected first_update_id<={}, got {} -- "
+                         "flagging for resync", symbol_, last_final_update_id_ + 1, first_update_id);
+            needs_resync_.store(true, std::memory_order_relaxed);
+            return;
+        }
+        last_final_update_id_ = final_update_id;
+    }
+
     applyLevel(side, price, size);
-    last_final_update_id_ = final_update_id;
 }
 
 bool OrderBook::applySnapshot(const SnapshotData& snapshot) {
     if (needs_resync_.load(std::memory_order_relaxed)) return false;
+
     std::sort(buffer_.begin(), buffer_.end(), [](const BufferedDelta& a, const BufferedDelta& b) {
         return a.final_update_id < b.final_update_id;
     });
@@ -102,10 +113,10 @@ bool OrderBook::applySnapshot(const SnapshotData& snapshot) {
     while (start < buffer_.size() && buffer_[start].final_update_id <= snapshot.last_update_id) {
         ++start;
     }
+
     if (start < buffer_.size()) {
         const auto& first = buffer_[start];
-        if (first.first_update_id > snapshot.last_update_id + 1 ||
-            first.final_update_id < snapshot.last_update_id + 1) {
+        if (first.first_update_id > snapshot.last_update_id + 1) {
             spdlog::warn("[{}] snapshot does not bridge buffered deltas (lastUpdateId={}, "
                          "first buffered U={} u={}) -- resync required", symbol_,
                          snapshot.last_update_id, first.first_update_id, first.final_update_id);
@@ -119,26 +130,33 @@ bool OrderBook::applySnapshot(const SnapshotData& snapshot) {
     ask_count_ = 0;
     for (const auto& level : snapshot.bids) applyLevel(Side::Bid, level.price, level.size);
     for (const auto& level : snapshot.asks) applyLevel(Side::Ask, level.price, level.size);
+
     last_final_update_id_ = snapshot.last_update_id;
 
     for (size_t i = start; i < buffer_.size(); ++i) {
         const auto& delta = buffer_[i];
-        if (delta.final_update_id != last_final_update_id_ &&
-            delta.first_update_id != last_final_update_id_ + 1) {
-            spdlog::warn("[{}] gap in buffered deltas during drain: expected U={}, got {} "
-                         "-- resync required", symbol_, last_final_update_id_ + 1,
-                         delta.first_update_id);
-            buffer_.clear();
-            needs_resync_.store(true, std::memory_order_relaxed);
-            return false;
+
+        if (delta.final_update_id < last_final_update_id_) continue;
+
+        if (delta.final_update_id > last_final_update_id_) {
+            if (delta.first_update_id > last_final_update_id_ + 1) {
+                spdlog::warn("[{}] gap in buffered deltas during drain: expected U<={}, got {} "
+                             "-- resync required", symbol_, last_final_update_id_ + 1,
+                             delta.first_update_id);
+                buffer_.clear();
+                needs_resync_.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            last_final_update_id_ = delta.final_update_id;
         }
+
         applyLevel(delta.side, delta.price, delta.size);
-        last_final_update_id_ = delta.final_update_id;
     }
 
     buffer_.clear();
     buffer_.reserve(kMaxBufferedEvents);
     state_.store(SyncState::Synced, std::memory_order_relaxed);
+
     spdlog::info("[{}] synced (lastUpdateId={}, bids={}, asks={})", symbol_, last_final_update_id_,
                  bid_count_, ask_count_);
     return true;
@@ -155,17 +173,18 @@ void OrderBook::reset() {
 }
 
 std::optional<uint32_t> OrderBook::computeChecksum(int price_decimals, int qty_decimals) const {
-    if (bid_count_ == 0 || ask_count_ == 0) return std::nullopt;
+    if (bid_count_ < 10 || ask_count_ < 10) return std::nullopt;
+
     std::vector<std::pair<double, double>> asks;
     std::vector<std::pair<double, double>> bids;
-    asks.reserve(std::min<size_t>(10, ask_count_));
-    bids.reserve(std::min<size_t>(10, bid_count_));
-    for (size_t i = 0; i < ask_count_ && i < 10; ++i) {
+    asks.reserve(10);
+    bids.reserve(10);
+
+    for (size_t i = 0; i < 10; ++i) {
         asks.emplace_back(asks_[i].price, asks_[i].size);
-    }
-    for (size_t i = 0; i < bid_count_ && i < 10; ++i) {
         bids.emplace_back(bids_[i].price, bids_[i].size);
     }
+
     return kraken::computeBookChecksum(asks, bids, price_decimals, qty_decimals);
 }
 
@@ -183,13 +202,16 @@ std::optional<OrderBook::VwapQuote> OrderBook::vwap(Side side, double quantity) 
     if (quantity <= 0.0) return std::nullopt;
     const auto& levels = side == Side::Bid ? bids_ : asks_;
     const size_t count = side == Side::Bid ? bid_count_ : ask_count_;
+
     double remaining = quantity;
     double notional = 0.0;
+
     for (size_t i = 0; i < count && remaining > 0.0; ++i) {
         const double filled = std::min(remaining, levels[i].size);
         notional += filled * levels[i].price;
         remaining -= filled;
     }
+
     if (remaining > 1e-12) return std::nullopt;
     return VwapQuote{quantity, notional, notional / quantity};
 }

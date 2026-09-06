@@ -1,6 +1,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <csignal>
 #include <memory>
@@ -244,12 +245,11 @@ int main() {
     // its free virtual funds (no real capital, ever -- run_testnet_binance_exec
     // already guarantees this isn't the production client) so the full
     // signing -> order.place -> response-parsing round trip gets exercised
-    // concretely rather than just "the socket connected." Quantity comes
-    // from the live-fetched Binance trading rules above when available
-    // (falls back to a conservative placeholder with a loud warning if
-    // that fetch failed -- see the fail-closed note on strategy_config
-    // above for why a failed fetch doesn't mean this is unsafe, just that
-    // the quantity below isn't verified against real exchange minimums).
+    // concretely rather than just "the socket connected." The exchange's
+    // minimum base quantity alone is not enough for BTCUSDT: Binance also
+    // enforces a minimum quote notional. Use a small, step-aligned quantity
+    // that clears today's $5 BTCUSDT minimum on the Testnet rather than
+    // submitting minQty (which is only about $1 at current prices).
     const bool place_testnet_test_order =
         run_testnet_binance_exec && isEnabled("HFT_TESTNET_PLACE_TEST_ORDER");
     if (isEnabled("HFT_TESTNET_PLACE_TEST_ORDER") && !place_testnet_test_order) {
@@ -317,9 +317,13 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::seconds(3));
                 if (g_shutdown) return;
 
-                double qty = strategy_config.binance_rules.isConfigured()
-                                 ? strategy_config.binance_rules.min_quantity
-                                 : 0.0;
+                double qty = 0.0;
+                if (strategy_config.binance_rules.isConfigured()) {
+                    const auto& rules = strategy_config.binance_rules;
+                    constexpr double kDiagnosticBtcQuantity = 0.0001;
+                    qty = std::max(rules.min_quantity, kDiagnosticBtcQuantity);
+                    qty = std::ceil(qty / rules.quantity_step - 1e-12) * rules.quantity_step;
+                }
                 if (qty <= 0.0) {
                     qty = 0.001;
                     spdlog::warn("[testnet] live Binance trading rules unavailable -- using "

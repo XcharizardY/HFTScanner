@@ -12,35 +12,9 @@
 
 #include "Signing.hpp"
 #include "FastParse.hpp"
+#include "KrakenOrderParsing.hpp"
 
 namespace hft {
-
-namespace {
-OrderState mapKrakenExecutionStatus(std::string_view status) {
-    // Kraken v2 executions-channel order_status values, per the feedback
-    // that prompted this integration. Verify exact strings against live
-    // docs/testnet before trusting this against a funded account.
-    if (status == "pending_new" || status == "new") return OrderState::Acknowledged;
-    if (status == "partially_filled") return OrderState::PartiallyFilled;
-    if (status == "filled") return OrderState::Filled;
-    if (status == "rejected") return OrderState::Rejected;
-    if (status == "canceled") return OrderState::Canceled;
-    if (status == "expired") return OrderState::Expired;
-    return OrderState::Unknown;
-}
-
-std::string tokenFromResponse(const std::string& body) {
-    simdjson::padded_string padded(body);
-    simdjson::ondemand::parser parser;
-    simdjson::ondemand::document doc = parser.iterate(padded);
-    for (auto err [[maybe_unused]] : doc["error"]) {
-        return {};
-    }
-    std::string_view token;
-    if (doc["result"]["token"].get(token) != simdjson::SUCCESS || token.empty()) return {};
-    return std::string(token);
-}
-} // namespace
 
 KrakenExecutionClient::KrakenExecutionClient(std::string api_key, std::string api_secret,
                                               moodycamel::ConcurrentQueue<OrderEvent>& out_queue)
@@ -141,7 +115,7 @@ void KrakenExecutionClient::fetchTokenAndConnect() {
     }
 
     try {
-        std::string new_token = tokenFromResponse(body);
+        std::string new_token = parseKrakenWsToken(body);
         if (new_token.empty()) {
             spdlog::error("[kraken-exec] GetWebSocketsToken response missing token or error");
             scheduleReconnect();
@@ -279,7 +253,7 @@ void KrakenExecutionClient::refreshTokenAsync() {
             return;
         }
         try {
-            std::string new_token = tokenFromResponse(body);
+            std::string new_token = parseKrakenWsToken(body);
             if (new_token.empty()) {
                 spdlog::error("[kraken-exec] proactive token refresh returned no token");
                 net::post(ioc_, [this] { scheduleTokenRefresh(std::chrono::seconds(30)); });
@@ -309,11 +283,9 @@ void KrakenExecutionClient::sendCancelOrder(uint32_t userref) {
         }
         if (token.empty()) return;
 
-        std::ostringstream json;
-        json << R"({"method":"cancel_order","params":{"order_userref":[)" << userref
-             << R"(],"token":")" << token << R"("},"req_id":)" << userref << "}";
+        std::string json = buildKrakenCancelOrderJson(userref, token);
         try {
-            ws_.write(net::buffer(json.str()));
+            ws_.write(net::buffer(json));
             spdlog::info("[kraken-exec] sent best-effort cancel for userref={}", userref);
         } catch (const std::exception& e) {
             spdlog::warn("[kraken-exec] failed to send cancel for userref={}: {}", userref,
@@ -340,20 +312,10 @@ bool KrakenExecutionClient::placeMarketOrder(const std::string& client_order_id,
     }
     if (token.empty()) return false;
 
-    std::ostringstream json;
-    json << R"({"method":"add_order","params":{)"
-         << R"("order_type":"market",)"
-         << R"("side":")" << (side == OrderSide::Buy ? "buy" : "sell") << R"(",)"
-         << R"("order_qty":)" << quantity << ","
-         << R"("symbol":")" << symbol << R"(",)"
-         << R"("order_userref":)" << userref << ","
-         << R"("cl_ord_id":")" << client_order_id << R"(",)"
-         << R"("token":")" << token << R"("},)"
-         << R"("req_id":)" << userref
-         << "}";
+    std::string json = buildKrakenAddOrderJson(userref, client_order_id, symbol, side, quantity, token);
 
     try {
-        ws_.write(net::buffer(json.str()));
+        ws_.write(net::buffer(json));
         return true;
     } catch (const std::exception& e) {
         spdlog::error("[kraken-exec] failed to send add_order for {}: {}", client_order_id,
@@ -363,26 +325,13 @@ bool KrakenExecutionClient::placeMarketOrder(const std::string& client_order_id,
 }
 
 void KrakenExecutionClient::parseMessage(std::string_view payload) {
-    simdjson::padded_string padded(payload);
-    simdjson::ondemand::document doc = json_parser_.iterate(padded);
-
-    std::string_view method;
-    if (doc["method"].get(method) == simdjson::SUCCESS && method == "add_order") {
-        bool success = false;
-        doc["success"].get(success);
-
-        int64_t userref_raw = 0;
-        std::string client_order_id;
-        if (doc["result"]["order_userref"].get(userref_raw) == simdjson::SUCCESS) {
-            client_order_id = clientOrderIdForUserref(static_cast<uint32_t>(userref_raw));
-        }
+    if (auto add_order = parseKrakenAddOrderResponse(payload)) {
+        std::string client_order_id = clientOrderIdForUserref(add_order->userref);
         if (client_order_id.empty()) return; // can't correlate -- nothing we can push
 
-        if (!success) {
-            std::string_view err;
-            doc["error"].get(err);
+        if (!add_order->success) {
             pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Rejected, 0, 0,
-                                  std::string(err)});
+                                  add_order->error});
         } else {
             pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Acknowledged, 0,
                                   0, ""});
@@ -390,28 +339,11 @@ void KrakenExecutionClient::parseMessage(std::string_view payload) {
         return;
     }
 
-    std::string_view channel;
-    if (doc["channel"].get(channel) == simdjson::SUCCESS && channel == "executions") {
-        for (auto entry : doc["data"]) {
-            int64_t userref_raw = 0;
-            if (entry["order_userref"].get(userref_raw) != simdjson::SUCCESS) continue;
-            std::string client_order_id = clientOrderIdForUserref(static_cast<uint32_t>(userref_raw));
-            if (client_order_id.empty()) continue; // not one of ours (or an order we didn't place)
-
-            std::string_view order_status;
-            entry["order_status"].get(order_status);
-            OrderState state = mapKrakenExecutionStatus(order_status);
-            if (state == OrderState::Unknown) continue; // e.g. a pure book-adjacent event we don't track
-
-            double last_qty = 0.0;
-            entry["last_qty"].get(last_qty);
-            double last_price = 0.0;
-            entry["last_price"].get(last_price);
-
-            pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, state, last_qty, last_price,
-                                  ""});
-        }
-        return;
+    for (const auto& update : parseKrakenExecutionsMessage(payload)) {
+        std::string client_order_id = clientOrderIdForUserref(update.userref);
+        if (client_order_id.empty()) continue; // not one of ours (or an order we didn't place)
+        pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, update.state, update.last_qty,
+                              update.last_price, ""});
     }
 }
 
@@ -449,16 +381,7 @@ void KrakenExecutionClient::queryOrderStatusAsync(const std::string& client_orde
         }
 
         try {
-            simdjson::padded_string open_padded(open_body);
-            simdjson::ondemand::parser open_parser;
-            simdjson::ondemand::document open_doc = open_parser.iterate(open_padded);
-
-            bool found_open = false;
-            for (auto field [[maybe_unused]] : open_doc["result"]["open"].get_object()) {
-                found_open = true;
-                break;
-            }
-            if (found_open) {
+            if (krakenOpenOrdersHasAnyOrder(open_body)) {
                 spdlog::info("[kraken-exec] reconciliation: {} is genuinely still open on "
                              "Kraken's side -- leaving it to resolve normally",
                              client_order_id);
@@ -495,44 +418,34 @@ void KrakenExecutionClient::queryOrderStatusAsync(const std::string& client_orde
         }
 
         try {
-            simdjson::padded_string closed_padded(closed_body);
-            simdjson::ondemand::parser closed_parser;
-            simdjson::ondemand::document closed_doc = closed_parser.iterate(closed_padded);
-
-            for (auto field : closed_doc["result"]["closed"].get_object()) {
-                auto order = field.value();
-                std::string_view status;
-                order["status"].get(status);
-                double vol_exec = 0.0;
-                order["vol_exec"].get(vol_exec);
-                double price = 0.0;
-                order["price"].get(price);
-
-                if (vol_exec > 0.0) {
-                    spdlog::warn("[kraken-exec] reconciliation: {} resolved to Filled "
-                                 "(vol_exec={}) -- ack/fill was likely dropped, not the order",
-                                 client_order_id, vol_exec);
-                    pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Filled,
-                                          vol_exec, price, ""});
-                } else {
-                    spdlog::warn("[kraken-exec] reconciliation: {} resolved to Canceled/no-fill "
-                                 "(status={})",
-                                 client_order_id, std::string(status));
-                    pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Canceled,
-                                          0, 0, "reconciled: " + std::string(status)});
-                }
+            auto closed = findKrakenClosedOrder(closed_body);
+            if (!closed) {
+                // Not found in OpenOrders or ClosedOrders at all --
+                // Kraken never recorded this order (the add_order
+                // request itself never reached the matching engine, or
+                // was rejected before being recorded). Safe to treat as
+                // never-happened.
+                spdlog::warn("[kraken-exec] reconciliation: {} not found in Open or Closed "
+                             "orders -- treating as never received",
+                             client_order_id);
+                pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Rejected, 0,
+                                      0, "reconciled: order not found on exchange"});
                 return;
             }
 
-            // Not found in OpenOrders or ClosedOrders at all -- Kraken
-            // never recorded this order (the add_order request itself
-            // never reached the matching engine, or was rejected before
-            // being recorded). Safe to treat as never-happened.
-            spdlog::warn("[kraken-exec] reconciliation: {} not found in Open or Closed orders "
-                         "-- treating as never received",
-                         client_order_id);
-            pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Rejected, 0, 0,
-                                  "reconciled: order not found on exchange"});
+            if (closed->vol_exec > 0.0) {
+                spdlog::warn("[kraken-exec] reconciliation: {} resolved to Filled "
+                             "(vol_exec={}) -- ack/fill was likely dropped, not the order",
+                             client_order_id, closed->vol_exec);
+                pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Filled,
+                                      closed->vol_exec, closed->price, ""});
+            } else {
+                spdlog::warn("[kraken-exec] reconciliation: {} resolved to Canceled/no-fill "
+                             "(status={})",
+                             client_order_id, closed->status);
+                pushEvent(OrderEvent{client_order_id, ExchangeId::Kraken, OrderState::Canceled, 0,
+                                      0, "reconciled: " + closed->status});
+            }
         } catch (const std::exception& e) {
             spdlog::error("[kraken-exec] reconciliation: failed to parse ClosedOrders response "
                           "for {}: {}",
@@ -545,52 +458,27 @@ void KrakenExecutionClient::queryBalancesAsync(const std::string& base_asset,
                                                 const std::string& quote_asset,
                                                 BalanceCallback callback) {
     std::thread([this, base_asset, quote_asset, callback = std::move(callback)] {
-        const auto fail = [&callback] { callback(std::nullopt); };
         const std::string body = signedRestPost("/0/private/Balance", "");
         if (body.empty()) {
-            fail();
+            callback(std::nullopt);
             return;
         }
         try {
-            simdjson::padded_string padded(body);
-            simdjson::ondemand::parser parser;
-            simdjson::ondemand::document doc = parser.iterate(padded);
-            VenueBalance balance;
-            bool have_base = false;
-            bool have_quote = false;
-            for (auto field : doc["result"].get_object()) {
-                std::string_view asset;
-                if (field.unescaped_key().get(asset) != simdjson::SUCCESS) continue;
-                std::string_view amount;
-                auto value = field.value();
-                if (value.get(amount) != simdjson::SUCCESS) continue;
-                const auto is_asset = [](std::string_view venue_asset,
-                                         const std::string& requested) {
-                    if (venue_asset == requested) return true;
-                    if ((requested == "BTC" || requested == "XBT") &&
-                        (venue_asset == "XXBT" || venue_asset == "XBT")) return true;
-                    if (requested == "USD" && venue_asset == "ZUSD") return true;
-                    return false;
-                };
-                if (is_asset(asset, base_asset)) {
-                    balance.base_available = parseDouble(amount);
-                    have_base = true;
-                } else if (is_asset(asset, quote_asset)) {
-                    balance.quote_available = parseDouble(amount);
-                    have_quote = true;
-                }
-            }
-            if (!have_base || !have_quote) {
+            auto parsed = parseKrakenBalancePair(body, base_asset, quote_asset);
+            if (!parsed) {
                 spdlog::error("[inventory] Kraken Balance did not include {} / {}", base_asset,
                               quote_asset);
-                fail();
+                callback(std::nullopt);
                 return;
             }
+            VenueBalance balance;
+            balance.base_available = parsed->base_available;
+            balance.quote_available = parsed->quote_available;
             balance.observed_at = std::chrono::steady_clock::now();
             callback(balance);
         } catch (const std::exception& e) {
             spdlog::error("[inventory] Kraken account reconciliation threw: {}", e.what());
-            fail();
+            callback(std::nullopt);
         }
     }).detach();
 }

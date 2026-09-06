@@ -29,7 +29,7 @@ void testHmacRfc4231Case1() {
     std::string data = "Hi There";
 
     check(hmacSha256Hex(key, data) ==
-              "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff",
+              "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
           "HMAC-SHA256: RFC 4231 test case 1");
 
     check(hmacSha512Hex(key, data) ==

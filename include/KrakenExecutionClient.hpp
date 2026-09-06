@@ -120,7 +120,6 @@ private:
     tcp::resolver resolver_{ioc_};
     websocket::stream<beast::ssl_stream<beast::tcp_stream>> ws_{ioc_, ssl_ctx_};
     beast::flat_buffer buffer_;
-    simdjson::ondemand::parser json_parser_;
 
     // A token is accepted for 15 minutes by Kraken. Refresh it every 10
     // minutes and keep the authenticated socket alive; order requests use

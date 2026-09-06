@@ -94,6 +94,61 @@ void testCapacityLimitedInsert() {
     check(book.bestBid() && book.bestBid()->price == 1024.0,
           "capacity: best bid still untouched after the rejected worse-than-all insert");
 }
+// Regression test for the fix that changed computeChecksum()'s guard
+// from "non-empty" to "at least 10 levels on each side." Before this fix,
+// a book with only a handful of levels (e.g. right after a fresh sync,
+// before enough depth has arrived) would still attempt to compute a
+// checksum -- guaranteed to mismatch Kraken's real one, which always
+// reflects their full top-10 on both sides, not a false signal of actual
+// desync. This is exactly the kind of bug that would manifest as
+// "checksum mismatches immediately after connecting" without there being
+// anything actually wrong with the book.
+void testChecksumRequiresFullDepth() {
+    hft::OrderBook book("DEPTH");
+
+    hft::SnapshotData thin;
+    thin.last_update_id = 1;
+    thin.bids = {{99.0, 1.0}, {98.0, 1.0}, {97.0, 1.0}};
+    thin.asks = {{101.0, 1.0}, {102.0, 1.0}, {103.0, 1.0}};
+    check(book.applySnapshot(thin), "depth-guard: thin snapshot (3+3 levels) accepted");
+
+    check(!book.computeChecksum(1, 8),
+          "depth-guard: computeChecksum returns nullopt with fewer than 10 levels per side "
+          "(previously would have computed a guaranteed-wrong checksum instead)");
+
+    // Fill out to exactly 10 levels on each side.
+    for (int i = 0; i < 7; ++i) {
+        // Each pair belongs to one multi-level exchange message, so both
+        // levels deliberately share the same update ID.
+        const uint64_t update_id = 2 + i;
+        book.applyDelta(hft::Side::Bid, 96.0 - i, 1.0, update_id, update_id);
+        book.applyDelta(hft::Side::Ask, 104.0 + i, 1.0, update_id, update_id);
+    }
+
+    check(book.computeChecksum(1, 8).has_value(),
+          "depth-guard: computeChecksum returns a value once both sides reach 10 levels");
+}
+
+void testSnapshotDrainAppliesEveryLevelFromOneMessage() {
+    hft::OrderBook book("DRAIN");
+
+    // Deltas can arrive before the REST snapshot. Both levels below are in
+    // one message and must survive the buffered-drain path.
+    book.applyDelta(hft::Side::Bid, 100.0, 2.0, 11, 11);
+    book.applyDelta(hft::Side::Ask, 101.0, 3.0, 11, 11);
+
+    hft::SnapshotData initial;
+    initial.last_update_id = 10;
+    initial.bids = {{99.0, 1.0}};
+    initial.asks = {{102.0, 1.0}};
+
+    check(book.applySnapshot(initial),
+          "snapshot drain accepts a multi-level bridging message");
+    check(book.bestBid() && book.bestBid()->price == 100.0,
+          "snapshot drain applies the bid level from a multi-level message");
+    check(book.bestAsk() && book.bestAsk()->price == 101.0,
+          "snapshot drain applies the ask level from a multi-level message");
+}
 } // namespace
 
 int main() {
@@ -116,6 +171,8 @@ int main() {
     check(book.bestBid()->price == 99.0, "level deletion restores next-best bid");
 
     testCapacityLimitedInsert();
+    testChecksumRequiresFullDepth();
+    testSnapshotDrainAppliesEveryLevelFromOneMessage();
 
     return failures == 0 ? 0 : 1;
 }
