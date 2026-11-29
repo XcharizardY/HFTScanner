@@ -6,6 +6,45 @@
 
 namespace hft {
 
+namespace {
+
+// Kraken's REST API serializes decimal fields (vol_exec, price, balances,
+// etc.) as JSON strings, while the WS v2 channels use JSON numbers. Read
+// either shape rather than silently leaving the destination at 0.0 when
+// the type is not what a caller happened to expect. This is the same class
+// of bug documented for Binance's executedQty/cummulativeQuoteQty: a
+// type mismatch with simdjson's .get(double&) is not an exception, it just
+// leaves the value untouched.
+double readJsonNumber(simdjson::ondemand::value value) {
+    auto type = value.type();
+    if (type.error()) return 0.0;
+
+    switch (type.value()) {
+        case simdjson::ondemand::json_type::string: {
+            std::string_view text;
+            if (value.get_string().get(text) == simdjson::SUCCESS) return parseDouble(text);
+            break;
+        }
+        case simdjson::ondemand::json_type::number: {
+            double number = 0.0;
+            if (value.get_double().get(number) == simdjson::SUCCESS) return number;
+            break;
+        }
+        default:
+            break;
+    }
+    return 0.0;
+}
+
+template <typename JsonValue>
+double readJsonNumberField(JsonValue&& object, const char* key) {
+    auto field = object[key];
+    if (field.error()) return 0.0;
+    return readJsonNumber(field.value());
+}
+
+} // namespace
+
 OrderState mapKrakenExecutionStatus(std::string_view status) {
     // Kraken v2 executions-channel order_status values. Verify exact
     // strings against live docs/testnet before trusting this against a
@@ -126,8 +165,12 @@ std::optional<KrakenClosedOrderResult> findKrakenClosedOrder(std::string_view re
         std::string_view status;
         order["status"].get(status);
         result.status = std::string(status);
-        order["vol_exec"].get(result.vol_exec);
-        order["price"].get(result.price);
+        // Kraken's REST API returns these as quoted decimal strings (e.g.
+        // "0.00010000"), not JSON numbers -- readJsonNumberField handles
+        // both shapes so a future schema change can't silently zero them
+        // again. See the helper's comment for the live bug this fixes.
+        result.vol_exec = readJsonNumberField(order, "vol_exec");
+        result.price = readJsonNumberField(order, "price");
         return result;
     }
     return std::nullopt;

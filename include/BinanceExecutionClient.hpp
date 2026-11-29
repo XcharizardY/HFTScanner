@@ -8,12 +8,15 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 #include <concurrentqueue.h>
+#include <atomic>
 #include <mutex>
+#include <optional>
 #include <simdjson.h>
 #include <string>
 #include <unordered_map>
 
 #include "Backoff.hpp"
+#include "BackgroundTasks.hpp"
 #include "IExecutionClient.hpp"
 #include "OrderEvent.hpp"
 
@@ -78,7 +81,7 @@ private:
     net::io_context ioc_;
     ssl::context ssl_ctx_{ssl::context::tlsv12_client};
     tcp::resolver resolver_{ioc_};
-    websocket::stream<beast::ssl_stream<beast::tcp_stream>> ws_{ioc_, ssl_ctx_};
+    std::optional<websocket::stream<beast::ssl_stream<beast::tcp_stream>>> ws_;
     beast::flat_buffer buffer_;
     simdjson::ondemand::parser json_parser_;
 
@@ -96,8 +99,13 @@ private:
     // market-data-side equivalent and the docs this was verified against.
     bool use_testnet_;
 
-    bool stopping_ = false;
-    bool connected_ = false;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> connected_{false};
+
+    // Declared last so it is destroyed first; shutdown waits for any
+    // in-flight REST reconciliation/balance task before the members those
+    // tasks use are destroyed.
+    BackgroundTasks background_tasks_;
 };
 
 } // namespace hft

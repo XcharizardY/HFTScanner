@@ -27,9 +27,10 @@ std::string formatLevelForChecksum(std::string_view price_str, std::string_view 
 // Formats a double as a fixed-decimal-places string, e.g.
 // formatFixed(45283.5, 1) -> "45283.5", formatFixed(0.1, 8) -> "0.10000000".
 // This only reproduces Kraken's exact wire formatting if `decimals` matches
-// the pair's actual precision as configured on Kraken's side (obtainable
-// from their Instrument channel/REST endpoint) -- hardcoding it per pair,
-// as KrakenClient does for BTC/USD, is a scaffold-level simplification.
+// the pair's actual precision as configured on Kraken's side. Callers get
+// those values from TradingRulesLoader's AssetPairs fetch (with the
+// documented BTC/USD fallback in KrakenClient.hpp); don't hardcode a new
+// per-pair precision here.
 std::string formatFixed(double value, int decimals);
 
 // asks must be sorted low->high, bids high->low, each already truncated to

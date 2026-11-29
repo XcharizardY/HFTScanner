@@ -13,6 +13,7 @@
 
 #include <memory>
 #include <atomic>
+#include <optional>
 #include <string>
 
 #include "Backoff.hpp"
@@ -53,7 +54,7 @@ public:
     // the entry point of a dedicated std::thread per exchange.
     void run();
 
-    void stop();
+    virtual void stop();
 
     // Thread-safe: may be called from the strategy thread (e.g. when
     // OrderBook::needsResync() is observed). Posts the actual
@@ -79,8 +80,8 @@ protected:
     virtual void onConnected() {}
 
     // Thread-safe: safe to poll from a derived class's own background
-    // thread (e.g. BinanceClient's detached snapshot-fetch-with-retry
-    // thread) to know when to give up retrying because the client is
+    // thread (e.g. BinanceClient's tracked snapshot-fetch-with-retry
+    // task) to know when to give up retrying because the client is
     // shutting down.
     bool isStopping() const { return stopping_.load(std::memory_order_relaxed); }
 
@@ -112,7 +113,15 @@ private:
     net::io_context ioc_;
     ssl::context ssl_ctx_{ssl::context::tlsv12_client};
     tcp::resolver resolver_{ioc_};
-    websocket::stream<beast::ssl_stream<beast::tcp_stream>> ws_{ioc_, ssl_ctx_};
+
+    // Recreated on every connect. A Beast websocket stream (and its
+    // underlying SSL stream) cannot be reused for a new connection after a
+    // read error: the old TCP socket is still open and the SSL object is
+    // still in its established state, so reconnecting in place fails with
+    // already_connected / a broken TLS handshake. Reconstructing it per
+    // attempt is the supported pattern.
+    std::optional<websocket::stream<beast::ssl_stream<beast::tcp_stream>>> ws_;
+
     beast::flat_buffer buffer_;
 
     // Confined to this client's I/O thread. pushEvent()/pushSnapshot() copy

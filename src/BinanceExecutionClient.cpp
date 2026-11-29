@@ -53,32 +53,45 @@ void BinanceExecutionClient::run() {
 }
 
 void BinanceExecutionClient::stop() {
-    stopping_ = true;
+    stopping_.store(true, std::memory_order_relaxed);
     ioc_.stop();
+    background_tasks_.shutdown();
 }
 
 void BinanceExecutionClient::doConnect() {
     try {
+        // Rebuild the transport for every attempt; see ExchangeClient's
+        // equivalent comment. Reusing a websocket/SSL stream after a read
+        // error cannot work.
+        buffer_.consume(buffer_.size());
+        ws_.reset();
+        ws_.emplace(ioc_, ssl_ctx_);
+
         const std::string host = use_testnet_ ? "ws-api.testnet.binance.vision" : "ws-api.binance.com";
         auto const results = resolver_.resolve(host, "443");
-        beast::get_lowest_layer(ws_).connect(results);
-        beast::get_lowest_layer(ws_).socket().set_option(tcp::no_delay(true));
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        beast::get_lowest_layer(*ws_).connect(results);
+        beast::get_lowest_layer(*ws_).socket().set_option(tcp::no_delay(true));
 
-        if (!SSL_set_tlsext_host_name(ws_.next_layer().native_handle(), host.c_str())) {
+        if (!SSL_set_tlsext_host_name(ws_->next_layer().native_handle(), host.c_str())) {
             spdlog::error("[binance-exec] SNI setup failed");
             scheduleReconnect();
             return;
         }
 
-        ws_.next_layer().handshake(ssl::stream_base::client);
-        ws_.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        ws_->next_layer().handshake(ssl::stream_base::client);
+        ws_->set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
             req.set(beast::http::field::user_agent, "hft-scanner-exec/0.1");
         }));
-        ws_.handshake(host, "/ws-api/v3");
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        ws_->handshake(host, "/ws-api/v3");
 
-        connected_ = true;
+        connected_.store(true, std::memory_order_relaxed);
         spdlog::info("[binance-exec] connected{}", use_testnet_ ? " (testnet)" : "");
         backoff_.reset();
+        // Clear the handshake deadline before the long-lived read loop.
+        beast::get_lowest_layer(*ws_).expires_never();
         doRead();
     } catch (const std::exception& e) {
         spdlog::error("[binance-exec] connect failed: {}", e.what());
@@ -87,10 +100,10 @@ void BinanceExecutionClient::doConnect() {
 }
 
 void BinanceExecutionClient::doRead() {
-    ws_.async_read(buffer_, [this](beast::error_code ec, std::size_t) {
+    ws_->async_read(buffer_, [this](beast::error_code ec, std::size_t) {
         if (ec) {
-            connected_ = false;
-            if (!stopping_) {
+            connected_.store(false, std::memory_order_relaxed);
+            if (!stopping_.load(std::memory_order_relaxed)) {
                 spdlog::warn("[binance-exec] read error: {} -- reconnecting", ec.message());
                 scheduleReconnect();
             }
@@ -111,12 +124,12 @@ void BinanceExecutionClient::doRead() {
 }
 
 void BinanceExecutionClient::scheduleReconnect() {
-    if (stopping_) return;
+    if (stopping_.load(std::memory_order_relaxed)) return;
     auto delay = backoff_.next();
     spdlog::info("[binance-exec] reconnecting in {}ms", delay.count());
     auto timer = std::make_shared<net::steady_timer>(ioc_, delay);
     timer->async_wait([this, timer](beast::error_code) {
-        if (stopping_) return;
+        if (stopping_.load(std::memory_order_relaxed)) return;
         doConnect();
     });
 }
@@ -124,7 +137,7 @@ void BinanceExecutionClient::scheduleReconnect() {
 bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id,
                                                const std::string& symbol, OrderSide side,
                                                double quantity) {
-    if (!connected_) {
+    if (!connected_.load(std::memory_order_relaxed)) {
         spdlog::error("[binance-exec] placeMarketOrder({}) called while not connected",
                       client_order_id);
         return false;
@@ -192,7 +205,7 @@ bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id
          << "}";
 
     try {
-        ws_.write(net::buffer(json.str()));
+        ws_->write(net::buffer(json.str()));
         return true;
     } catch (const std::exception& e) {
         spdlog::error("[binance-exec] failed to send order.place for {}: {}", client_order_id,
@@ -203,7 +216,7 @@ bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id
 
 void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_order_id,
                                                      const std::string& symbol) {
-    std::thread([this, client_order_id, symbol] {
+    background_tasks_.run([this, client_order_id, symbol] {
         try {
             namespace http = beast::http;
             net::io_context rest_ioc;
@@ -219,7 +232,10 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
             }
 
             auto const results = resolver.resolve(rest_host, "443");
+            // Bound every blocking phase: stop() waits for this task.
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             beast::get_lowest_layer(stream).connect(results);
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             stream.handshake(ssl::stream_base::client);
 
             uint64_t timestamp_ms = static_cast<uint64_t>(
@@ -249,10 +265,12 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
             req.set(http::field::host, rest_host);
             req.set(http::field::user_agent, "hft-scanner-exec/0.1");
             req.set("X-MBX-APIKEY", api_key_);
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             http::write(stream, req);
 
             beast::flat_buffer buf;
             http::response<http::string_body> res;
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             http::read(stream, buf, res);
 
             beast::error_code ec;
@@ -264,18 +282,30 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
 
             if (res.result() != http::status::ok) {
                 // Binance's error shape: {"code":-2013,"msg":"Order does not exist."}
-                // -2013 specifically means Binance never recorded this order --
-                // safe to treat as never-happened, same as Kraken's
-                // not-found-in-either-Open/ClosedOrders case.
+                // Only -2013 means Binance never recorded this order -- safe
+                // to treat as never-happened, same as Kraken's
+                // not-found-in-either-Open/ClosedOrders case. Any other
+                // non-200 (bad signature, rate limit, 5xx) says nothing
+                // about whether the order is live; pushing Rejected there
+                // would make ExecutionEngine believe a possibly-live leg
+                // was never sent. Leave those inconclusive so the
+                // secondary timeout escalates instead.
                 int64_t code = 0;
-                doc["code"].get(code);
                 std::string_view msg;
+                doc["code"].get(code);
                 doc["msg"].get(msg);
-                spdlog::warn("[binance-exec] reconciliation: {} query failed code={} msg={} -- "
-                             "treating as never received",
-                             client_order_id, code, std::string(msg));
-                pushEvent(OrderEvent{client_order_id, ExchangeId::Binance, OrderState::Rejected, 0,
-                                      0, "reconciled: " + std::string(msg)});
+                if (binanceOrderDoesNotExist(code)) {
+                    spdlog::warn("[binance-exec] reconciliation: {} query failed code={} msg={} -- "
+                                 "treating as never received",
+                                 client_order_id, code, std::string(msg));
+                    pushEvent(OrderEvent{client_order_id, ExchangeId::Binance,
+                                          OrderState::Rejected, 0, 0,
+                                          "reconciled: " + std::string(msg)});
+                } else {
+                    spdlog::warn("[binance-exec] reconciliation: {} query failed code={} msg={} -- "
+                                 "inconclusive, leaving it to the secondary timeout",
+                                 client_order_id, code, std::string(msg));
+                }
                 return;
             }
 
@@ -302,13 +332,16 @@ void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_ord
                          "ExecutionEngine's secondary timeout will escalate",
                          client_order_id, e.what());
         }
-    }).detach();
+    });
 }
 
 void BinanceExecutionClient::queryBalancesAsync(const std::string& base_asset,
                                                  const std::string& quote_asset,
                                                  BalanceCallback callback) {
-    std::thread([this, base_asset, quote_asset, callback = std::move(callback)] {
+    // Copy rather than move the callback: if the client is already shutting
+    // down, run() refuses the task and the caller still needs its failure
+    // notification instead of silently hanging.
+    const bool started = background_tasks_.run([this, base_asset, quote_asset, callback] {
         const auto fail = [&callback] { callback(std::nullopt); };
         try {
             namespace http = beast::http;
@@ -322,7 +355,9 @@ void BinanceExecutionClient::queryBalancesAsync(const std::string& base_asset,
                 return;
             }
             const auto results = resolver.resolve(rest_host, "443");
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             beast::get_lowest_layer(stream).connect(results);
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             stream.handshake(ssl::stream_base::client);
 
             const uint64_t timestamp_ms = static_cast<uint64_t>(
@@ -334,9 +369,11 @@ void BinanceExecutionClient::queryBalancesAsync(const std::string& base_asset,
                 http::verb::get, "/api/v3/account?" + payload + "&signature=" + signature, 11};
             req.set(http::field::host, rest_host);
             req.set("X-MBX-APIKEY", api_key_);
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             http::write(stream, req);
             beast::flat_buffer buffer;
             http::response<http::string_body> res;
+            beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
             http::read(stream, buffer, res);
             beast::error_code ec;
             stream.shutdown(ec);
@@ -380,7 +417,10 @@ void BinanceExecutionClient::queryBalancesAsync(const std::string& base_asset,
             spdlog::error("[inventory] Binance account reconciliation threw: {}", e.what());
             fail();
         }
-    }).detach();
+    });
+    if (!started) {
+        callback(std::nullopt);
+    }
 }
 
 void BinanceExecutionClient::parseMessage(std::string_view payload) {

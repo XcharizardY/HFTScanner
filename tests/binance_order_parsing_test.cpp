@@ -46,7 +46,20 @@ void testStatusMapping() {
           "status: unrecognized string -> Unknown, not a crash");
 }
 
-// --- 2. The actual bug: string-typed decimal fields ------------------------
+// --- 2. Reconciliation error classification --------------------------------
+// Only Binance's documented "order does not exist" code may be treated as
+// never-received. Auth failures, rate limits, and 5xx responses are
+// inconclusive about whether the order is live, so they must not produce a
+// synthetic Rejected event in ExecutionEngine.
+void testOrderNotFoundErrorClassification() {
+    check(binanceOrderDoesNotExist(-2013), "reconcile: -2013 is recognized as order-not-found");
+    check(!binanceOrderDoesNotExist(-2015), "reconcile: -2015 (invalid API key) is not not-found");
+    check(!binanceOrderDoesNotExist(-1003), "reconcile: -1003 (rate limit) is not not-found");
+    check(!binanceOrderDoesNotExist(-1000), "reconcile: -1000 (unknown) is not not-found");
+    check(!binanceOrderDoesNotExist(0), "reconcile: missing/zero code is not not-found");
+}
+
+// --- 3. The actual bug: string-typed decimal fields ------------------------
 // Binance's own documented GET /api/v3/order example response (an unfilled
 // NEW order): https://developers.binance.com/docs/binance-spot-api-docs
 // shows executedQty/cummulativeQuoteQty as quoted strings, e.g.
@@ -165,6 +178,7 @@ void testPartiallyFilledOrder() {
 
 int main() {
     testStatusMapping();
+    testOrderNotFoundErrorClassification();
     testUnfilledOrderRestShape();
     testFilledOrderRestShape();
     testFilledOrderWsEnvelopeShape();

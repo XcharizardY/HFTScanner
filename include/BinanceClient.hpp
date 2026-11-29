@@ -1,5 +1,6 @@
 #pragma once
 
+#include "BackgroundTasks.hpp"
 #include "ExchangeClient.hpp"
 
 namespace hft {
@@ -32,6 +33,8 @@ public:
                   std::shared_ptr<FrameRecorder> recorder = {},
                   bool use_testnet = false);
 
+    void stop() override;
+
 protected:
     void parseMessage(std::string_view payload) override;
     void onConnected() override;
@@ -48,6 +51,11 @@ private:
     // Verified against Binance's testnet docs; see BinanceExecutionClient
     // for the execution-side equivalent.
     bool use_testnet_;
+
+    // Declared last so it is destroyed first; shutdown waits for an
+    // in-flight snapshot fetch/retry before the members it touches are
+    // destroyed.
+    BackgroundTasks background_tasks_;
 };
 
 } // namespace hft

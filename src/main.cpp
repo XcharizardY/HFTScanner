@@ -29,8 +29,19 @@ void handleSigint(int) { g_shutdown = true; }
 // Reads an environment variable; returns empty string if unset. Never
 // logs the value -- these are used for API secrets.
 std::string getEnv(const char* name) {
+#if defined(_MSC_VER)
+    // std::getenv is flagged as unsafe by MSVC (C4996); _dupenv_s returns a
+    // heap copy we own and must free.
+    char* buffer = nullptr;
+    size_t size = 0;
+    if (_dupenv_s(&buffer, &size, name) != 0 || buffer == nullptr) return {};
+    std::string value(buffer);
+    std::free(buffer);
+    return value;
+#else
     const char* v = std::getenv(name);
     return v ? std::string(v) : std::string();
+#endif
 }
 
 bool isEnabled(const char* name) { return getEnv(name) == "1"; }

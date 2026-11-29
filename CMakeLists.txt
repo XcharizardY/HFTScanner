@@ -77,6 +77,12 @@ add_executable(hft_scanner
 
 target_include_directories(hft_scanner PRIVATE include)
 
+# Boost.Asio needs a recent Windows SDK target to use the modern
+# condition-variable/IOCP paths; without this it warns and falls back.
+if(WIN32)
+    target_compile_definitions(hft_scanner PRIVATE _WIN32_WINNT=0x0601)
+endif()
+
 target_link_libraries(hft_scanner PRIVATE
     Boost::system
     OpenSSL::SSL

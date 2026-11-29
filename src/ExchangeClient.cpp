@@ -26,9 +26,9 @@ ExchangeClient::ExchangeClient(ExchangeId id,
 void ExchangeClient::pushEvent(Side side, double price, double size,
                                 uint64_t first_update_id, uint64_t final_update_id,
                                 bool has_checksum, uint32_t expected_checksum) {
-    // MarketEvent's Delta variant is trivially-copyable; enqueue is
-    // allocation-free on the steady-state path (moodycamel pre-allocates
-    // blocks).
+    // Enqueue is allocation-free on the steady-state Delta path (moodycamel
+    // pre-allocates blocks); only the rare Snapshot variant populates the
+    // shared_ptr field.
     MarketEvent ev;
     ev.exchange = id_;
     ev.type = EventType::Delta;
@@ -63,13 +63,23 @@ void ExchangeClient::forceReconnect() {
     net::post(ioc_, [this] {
         spdlog::warn("[{}] forced reconnect (resync required)", host_);
         beast::error_code ec;
-        beast::get_lowest_layer(ws_).socket().close(ec);
+        if (ws_) {
+            beast::get_lowest_layer(*ws_).socket().close(ec);
+        }
         scheduleReconnect();
     });
 }
 
 void ExchangeClient::run() {
-    doConnect();
+    // doConnect() performs blocking DNS/connect/handshake work; a failure
+    // there must fall into the reconnect path rather than escaping and
+    // terminating the client's dedicated thread.
+    try {
+        doConnect();
+    } catch (const std::exception& e) {
+        spdlog::error("[{}] initial connect failed: {}", host_, e.what());
+        scheduleReconnect();
+    }
     ioc_.run();
 }
 
@@ -79,12 +89,24 @@ void ExchangeClient::stop() {
 }
 
 void ExchangeClient::doConnect() {
+    // A read error leaves the old socket/SSL session in an unusable state;
+    // rebuild the transport before every connection attempt. Any partial
+    // bytes left in buffer_ belong to the old connection and must not be
+    // fed to the new one.
+    buffer_.consume(buffer_.size());
+    ws_.reset();
+    ws_.emplace(ioc_, ssl_ctx_);
+
     auto const results = resolver_.resolve(host_, port_);
 
-    beast::get_lowest_layer(ws_).connect(results);
-    beast::get_lowest_layer(ws_).socket().set_option(tcp::no_delay(true));
+    // Bound the blocking connect/handshake phases so a stalled reconnect
+    // cannot hang the I/O thread forever. Cleared again before the async
+    // read loop -- an inherited deadline would abort every connection.
+    beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+    beast::get_lowest_layer(*ws_).connect(results);
+    beast::get_lowest_layer(*ws_).socket().set_option(tcp::no_delay(true));
 
-    if (!SSL_set_tlsext_host_name(ws_.next_layer().native_handle(), host_.c_str())) {
+    if (!SSL_set_tlsext_host_name(ws_->next_layer().native_handle(), host_.c_str())) {
         spdlog::error("[{}] SSL_set_tlsext_host_name failed", host_);
         scheduleReconnect();
         return;
@@ -94,21 +116,26 @@ void ExchangeClient::doConnect() {
 }
 
 void ExchangeClient::doHandshake() {
-    ws_.next_layer().handshake(ssl::stream_base::client);
+    beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+    ws_->next_layer().handshake(ssl::stream_base::client);
 
-    ws_.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+    ws_->set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
         req.set(beast::http::field::user_agent, "hft-scanner/0.1");
     }));
 
-    ws_.handshake(host_, target_);
+    beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+    ws_->handshake(host_, target_);
 
     spdlog::info("[{}] WebSocket connected, target={}", host_, target_);
     backoff_.reset(); // connection confirmed live -- next failure starts from the base delay again
 
     if (auto sub = subscriptionMessage(); !sub.empty()) {
-        ws_.write(net::buffer(sub));
+        ws_->write(net::buffer(sub));
         spdlog::info("[{}] sent subscription: {}", host_, sub);
     }
+
+    // Handshake deadlines must not leak into the long-lived read loop.
+    beast::get_lowest_layer(*ws_).expires_never();
 
     onConnected();
 
@@ -116,7 +143,7 @@ void ExchangeClient::doHandshake() {
 }
 
 void ExchangeClient::doRead() {
-    ws_.async_read(buffer_, [this](beast::error_code ec, std::size_t) {
+    ws_->async_read(buffer_, [this](beast::error_code ec, std::size_t) {
         current_ingress_cycles_ = readCycleCounter();
         if (ec) {
             if (!stopping_) {

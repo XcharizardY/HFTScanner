@@ -60,17 +60,16 @@ void BinanceClient::onConnected() {
     fetchSnapshotAsync();
 }
 
+void BinanceClient::stop() {
+    ExchangeClient::stop();
+    background_tasks_.shutdown();
+}
+
 void BinanceClient::fetchSnapshotAsync() {
-    // Deliberately a plain detached thread rather than a member we track
-    // and join: this fires at most once per (re)connect, is not a
-    // steady-state cost, and BinanceClient may reconnect (and therefore
-    // call this again) before any previous fetch thread has been joined
-    // in a clean lifecycle spot. Detaching is the pragmatic trade-off
-    // here; if BinanceClient itself is destructed while a fetch is still
-    // in flight, that thread simply finishes and its enqueue is a no-op
-    // from the caller's perspective (the queue and this object's fields
-    // it touches -- none -- outlive it safely since it only pushes to
-    // out_queue_, which is owned by main() for the process lifetime).
+    // Fires at most once per (re)connect. Runs on a tracked background
+    // thread (BackgroundTasks) rather than a detached one so stop() can
+    // wait for it: a detached fetch could otherwise still be reading
+    // use_testnet_/symbol_upper_ after this client is destroyed.
     //
     // Retries with backoff on failure (HTTP error, e.g. a 429 rate limit,
     // or a thrown exception) rather than giving up after one attempt: a
@@ -78,7 +77,7 @@ void BinanceClient::fetchSnapshotAsync() {
     // Buffering until the delta buffer filled and forced a disconnect --
     // slow, and wasteful of everything buffered in the meantime. Bounded
     // by isStopping() so this doesn't retry forever into a shutdown.
-    std::thread([this] {
+    background_tasks_.run([this] {
         ReconnectBackoff backoff(std::chrono::milliseconds(500), std::chrono::seconds(30));
         while (!isStopping()) {
             bool success = false;
@@ -93,7 +92,11 @@ void BinanceClient::fetchSnapshotAsync() {
                     spdlog::error("[binance-rest] SSL SNI setup failed");
                 } else {
                     auto const results = resolver.resolve(rest_host, "443");
+                    // Bound every blocking phase: stop() waits for this
+                    // task, so a hung socket must not stall shutdown.
+                    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
                     beast::get_lowest_layer(stream).connect(results);
+                    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
                     stream.handshake(ssl::stream_base::client);
 
                     std::string target = "/api/v3/depth?symbol=" + symbol_upper_ + "&limit=1000";
@@ -101,10 +104,12 @@ void BinanceClient::fetchSnapshotAsync() {
                     req.set(http::field::host, rest_host);
                     req.set(http::field::user_agent, "hft-scanner/0.1");
 
+                    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
                     http::write(stream, req);
 
                     beast::flat_buffer buffer;
                     http::response<http::string_body> res;
+                    beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
                     http::read(stream, buffer, res);
 
                     if (res.result() != http::status::ok) {
@@ -162,9 +167,18 @@ void BinanceClient::fetchSnapshotAsync() {
 
             auto delay = backoff.next();
             spdlog::info("[binance-rest] retrying snapshot fetch in {}ms", delay.count());
-            std::this_thread::sleep_for(delay);
+            // Sleep in short slices so stop() doesn't have to wait out a
+            // backoff of up to 30 seconds.
+            const auto deadline = std::chrono::steady_clock::now() + delay;
+            while (!isStopping()) {
+                const auto remaining = deadline - std::chrono::steady_clock::now();
+                if (remaining <= std::chrono::milliseconds::zero()) break;
+                std::this_thread::sleep_for(std::min(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(remaining),
+                    std::chrono::milliseconds(50)));
+            }
         }
-    }).detach();
+    });
 }
 
 void BinanceClient::parseMessage(std::string_view payload) {

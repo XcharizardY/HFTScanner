@@ -14,6 +14,13 @@ namespace hft {
 // vocabulary.
 OrderState mapBinanceOrderStatus(std::string_view status);
 
+// True only for the documented "order does not exist" error code returned
+// by GET /api/v3/order. Any other non-200 response (invalid API key,
+// rate limit, 5xx, etc.) is inconclusive about whether the order exists
+// and must NOT be treated as "never received" -- doing so would make the
+// reconciliation path lie about a live order's state.
+inline bool binanceOrderDoesNotExist(int64_t code) noexcept { return code == -2013; }
+
 struct BinanceOrderFill {
     OrderState state = OrderState::Unknown;
     double executed_qty = 0.0;

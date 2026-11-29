@@ -4,6 +4,50 @@ Chronological record of notable changes, especially real bugs found and
 fixed. For current architecture/design rationale, see `docs/DESIGN.md`.
 For current build/run instructions and status, see `README.md`.
 
+## 2026-11-30 -- Codebase audit and robustness fixes
+
+Whole-tree review of the source, headers, tests, and build flags. The
+audit found one live parsing bug plus several shutdown/reconnect hazards:
+
+1. **Kraken `ClosedOrders` silently zeroed `vol_exec`/`price`.** Kraken's
+   REST API returns these decimals as JSON strings (`"0.00010000"`), and
+   `findKrakenClosedOrder()` read them with simdjson's `.get(double&)`,
+   which leaves the destination at `0.0` on a type mismatch. A reconciled
+   Kraken fill therefore looked like a canceled/no-fill order. The parser
+   now accepts either shape via a shared `readJsonNumberField()` helper.
+   Regression tests cover string fields (the real REST shape), numeric
+   fields, and absent fields.
+2. **Binance reconciliation misclassified every non-200 as "never
+   received".** Only Binance error code `-2013` means the order does not
+   exist. Auth failures, rate limits, and 5xx responses say nothing about
+   whether an order is live, and synthesizing `Rejected` for them could
+   make `ExecutionEngine` re-send a possibly-resting leg. Non-`-2013`
+   failures are now logged as inconclusive and left to the secondary
+   timeout. Covered by `binance_order_parsing_test`.
+3. **Reconnect reused a dead transport.** A Beast websocket/SSL stream
+   cannot be reused after a read error (the old socket is still open and
+   the SSL object remains established), so reconnecting in place failed.
+   All three clients now hold the stream in `std::optional` and rebuild it
+   on every connect attempt, discarding buffered bytes from the previous
+   connection.
+4. **Detached background threads could outlive their client.** REST
+   reconciliation/balance queries, the Kraken token refresh, and Binance's
+   snapshot retry loop were detached while capturing `this`. They are now
+   tracked by `BackgroundTasks`; `stop()` waits for them, and new tasks
+   are refused once shutdown begins. REST calls have socket deadlines and
+   the snapshot retry sleep is sliced so shutdown stays bounded.
+5. **Data races on client state.** `stopping_`/`connected_` are now
+   `std::atomic<bool>` in both execution clients; the racy foreign-thread
+   `token_refresh_timer_->cancel()` was removed (stopping the io_context
+   is sufficient). `ExchangeClient::stop()` is virtual so derived clients
+   can join their tasks.
+6. **Build warnings.** Guarded `NOMINMAX`, replaced MSVC-flagged
+   `std::getenv` with `_dupenv_s`, and defined `_WIN32_WINNT=0x0601` for
+   Boost.Asio. Also value-initialized `ExchangeId`/`OrderSide`/`OrderState`
+   fields and corrected stale comments about `MarketEvent` trivial
+   copyability, Kraken's subscription depth/checksum location, and
+   per-pair precision.
+
 ## 2026-09-01 -- Binance testnet validation
 
 First live exercise of the execution path, via `HFT_USE_TESTNET=1` +

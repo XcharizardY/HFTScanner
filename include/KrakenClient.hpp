@@ -5,13 +5,13 @@
 namespace hft {
 
 // Kraken WebSocket v2 book channel: wss://ws.kraken.com/v2
-// Subscription: {"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":10}}
+// Subscription: {"method":"subscribe","params":{"channel":"book","symbol":["BTC/USD"],"depth":1000}}
 //
 // Unlike Binance, Kraken sends a full "type":"snapshot" message as the
 // first message after subscribing -- no separate REST call needed.
 // Subsequent messages are "type":"update" with only the changed levels.
-// Both snapshot and update messages carry a top-level "checksum" (CRC32
-// over the top 10 price levels) that KrakenChecksum.hpp validates.
+// Both snapshot and update messages carry a per-book-entry "checksum"
+// (CRC32 over the top 10 price levels) that KrakenChecksum.hpp validates.
 //
 // Kraken has no Binance-style U/u sequence pair; this client uses a local
 // incrementing counter for both first_update_id and final_update_id per

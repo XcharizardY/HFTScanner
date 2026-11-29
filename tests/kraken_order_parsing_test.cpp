@@ -229,6 +229,55 @@ void testFindClosedOrderFilled() {
     check(result->status == "closed", "ClosedOrders: status text captured");
 }
 
+void testFindClosedOrderNumericFields() {
+    // Defensive coverage for the other legal JSON shape: the WS channels
+    // use numbers, and a future REST schema revision could too. The parser
+    // must accept both rather than silently zeroing the fields again.
+    const char* closed_json = R"({
+        "error": [],
+        "result": {
+            "closed": {
+                "OQJSXE-F5FOM-IXHVL4": {
+                    "status": "closed",
+                    "vol_exec": 0.0001,
+                    "price": 77282.06
+                }
+            }
+        }
+    })";
+
+    auto result = findKrakenClosedOrder(closed_json);
+    check(result.has_value(), "ClosedOrders numeric fields: order found");
+    checkNear(result->vol_exec, 0.0001, 1e-9,
+              "ClosedOrders numeric fields: vol_exec parsed correctly");
+    checkNear(result->price, 77282.06, 1e-2,
+              "ClosedOrders numeric fields: price parsed correctly");
+}
+
+void testFindClosedOrderMissingNumericFields() {
+    // A closed order with no fills (canceled/rejected) may omit vol_exec or
+    // price entirely. Missing fields must degrade to 0.0, not throw or
+    // leave uninitialized data.
+    const char* closed_json = R"({
+        "error": [],
+        "result": {
+            "closed": {
+                "OQJSXE-F5FOM-IXHVL4": {
+                    "status": "canceled"
+                }
+            }
+        }
+    })";
+
+    auto result = findKrakenClosedOrder(closed_json);
+    check(result.has_value(), "ClosedOrders missing fields: order still found");
+    checkNear(result->vol_exec, 0.0, 1e-12,
+              "ClosedOrders missing fields: vol_exec defaults to zero");
+    checkNear(result->price, 0.0, 1e-12,
+              "ClosedOrders missing fields: price defaults to zero");
+    check(result->status == "canceled", "ClosedOrders missing fields: status captured");
+}
+
 void testFindClosedOrderNotFound() {
     const char* empty_json = R"({"error": [], "result": {"closed": {}}})";
     check(!findKrakenClosedOrder(empty_json),
@@ -302,6 +351,8 @@ int main() {
     testParseExecutionsMessageIgnoresOtherChannels();
     testOpenOrdersHasAnyOrder();
     testFindClosedOrderFilled();
+    testFindClosedOrderNumericFields();
+    testFindClosedOrderMissingNumericFields();
     testFindClosedOrderNotFound();
     testParseWsToken();
     testParseBalancePairLegacyAssetCodes();

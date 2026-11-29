@@ -47,8 +47,8 @@ inline const char* toString(OrderSide s) { return s == OrderSide::Buy ? "Buy" : 
 // ack/fill/reject to the order that caused it.
 struct Order {
     std::string client_order_id;
-    ExchangeId exchange;
-    OrderSide side;
+    ExchangeId exchange = ExchangeId::Binance; // callers always set this explicitly
+    OrderSide side = OrderSide::Buy;           // ditto -- value-init avoids indeterminate reads
     std::string symbol;
     double requested_qty = 0.0;
     double filled_qty = 0.0;

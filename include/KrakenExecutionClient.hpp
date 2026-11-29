@@ -13,11 +13,13 @@
 #include <cstdint>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <simdjson.h>
 #include <string>
 #include <unordered_map>
 
 #include "Backoff.hpp"
+#include "BackgroundTasks.hpp"
 #include "IExecutionClient.hpp"
 #include "OrderEvent.hpp"
 
@@ -118,7 +120,9 @@ private:
     net::io_context ioc_;
     ssl::context ssl_ctx_{ssl::context::tlsv12_client};
     tcp::resolver resolver_{ioc_};
-    websocket::stream<beast::ssl_stream<beast::tcp_stream>> ws_{ioc_, ssl_ctx_};
+    // Rebuilt per connection attempt; see ExchangeClient.hpp for why a
+    // websocket/SSL stream cannot be reused after a read error.
+    std::optional<websocket::stream<beast::ssl_stream<beast::tcp_stream>>> ws_;
     beast::flat_buffer buffer_;
 
     // A token is accepted for 15 minutes by Kraken. Refresh it every 10
@@ -135,8 +139,15 @@ private:
 
     ReconnectBackoff backoff_;
 
-    bool stopping_ = false;
-    bool connected_ = false;
+    // Read from the I/O thread and the REST/token-refresh background
+    // threads; must be atomic.
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> connected_{false};
+
+    // Declared last so it is destroyed first; shutdown waits for in-flight
+    // token-refresh/reconciliation/balance tasks before the members they
+    // use are destroyed.
+    BackgroundTasks background_tasks_;
 };
 
 } // namespace hft

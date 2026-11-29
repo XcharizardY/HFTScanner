@@ -29,17 +29,20 @@ struct SnapshotData {
 // The payload passed from a network (I/O) thread into the lock-free queue
 // consumed by the strategy thread.
 //
-// Delta events are the steady-state case and stay trivially-copyable and
-// small so they move through moodycamel::ConcurrentQueue cheaply with no
-// heap allocation. Snapshot events are rare (once per connect) and carry
-// a shared_ptr<SnapshotData> instead.
+// Delta events are the steady-state case and avoid heap allocation so they
+// move through moodycamel::ConcurrentQueue cheaply. (MarketEvent as a whole
+// is not literally trivially copyable because of the snapshot shared_ptr,
+// but the Delta path never populates that pointer.) Snapshot events are
+// rare (once per connect) and carry a shared_ptr<SnapshotData> instead.
 //
 // first_update_id / final_update_id map to Binance's U / u. For Kraken,
 // which has no equivalent pair, both fields are set to the same locally
 // incremented counter -- see KrakenClient for why that's still a valid
 // "only apply if newer" guard.
 struct MarketEvent {
-    ExchangeId exchange;
+    // Producers always overwrite this; value-init avoids indeterminate
+    // reads if a future construction path forgets.
+    ExchangeId exchange = ExchangeId::Binance;
     EventType type = EventType::Delta;
 
     // Valid when type == Delta.

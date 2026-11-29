@@ -42,9 +42,13 @@ void KrakenExecutionClient::run() {
 }
 
 void KrakenExecutionClient::stop() {
-    stopping_ = true;
-    if (token_refresh_timer_) token_refresh_timer_->cancel();
+    stopping_.store(true, std::memory_order_relaxed);
+    // ioc_.stop() prevents the refresh timer's handler from running; do
+    // not touch token_refresh_timer_ here -- the timer lives on the I/O
+    // thread and cancelling it from this (foreign) thread races with
+    // scheduleTokenRefresh().
     ioc_.stop();
+    background_tasks_.shutdown();
 }
 
 std::string KrakenExecutionClient::signedRestPost(const std::string& path,
@@ -62,7 +66,11 @@ std::string KrakenExecutionClient::signedRestPost(const std::string& path,
         }
 
         auto const results = resolver.resolve("api.kraken.com", "443");
+        // Bound every blocking phase: shutdown() waits for these tasks,
+        // so a hung socket must not turn into an indefinite shutdown.
+        beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
         beast::get_lowest_layer(stream).connect(results);
+        beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
         stream.handshake(ssl::stream_base::client);
 
         uint64_t nonce = static_cast<uint64_t>(
@@ -87,10 +95,12 @@ std::string KrakenExecutionClient::signedRestPost(const std::string& path,
         req.set("API-Sign", api_sign);
         req.body() = post_data;
         req.prepare_payload();
+        beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
         http::write(stream, req);
 
         beast::flat_buffer buf;
         http::response<http::string_body> res;
+        beast::get_lowest_layer(stream).expires_after(std::chrono::seconds(10));
         http::read(stream, buf, res);
 
         beast::error_code ec;
@@ -134,28 +144,40 @@ void KrakenExecutionClient::fetchTokenAndConnect() {
 
 void KrakenExecutionClient::doConnect() {
     try {
-        auto const results = resolver_.resolve("ws-auth.kraken.com", "443");
-        beast::get_lowest_layer(ws_).connect(results);
-        beast::get_lowest_layer(ws_).socket().set_option(tcp::no_delay(true));
+        // Fresh transport per attempt; stale bytes from the previous
+        // connection must not leak into the new one.
+        buffer_.consume(buffer_.size());
+        ws_.reset();
+        ws_.emplace(ioc_, ssl_ctx_);
 
-        if (!SSL_set_tlsext_host_name(ws_.next_layer().native_handle(), "ws-auth.kraken.com")) {
+        auto const results = resolver_.resolve("ws-auth.kraken.com", "443");
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        beast::get_lowest_layer(*ws_).connect(results);
+        beast::get_lowest_layer(*ws_).socket().set_option(tcp::no_delay(true));
+
+        if (!SSL_set_tlsext_host_name(ws_->next_layer().native_handle(), "ws-auth.kraken.com")) {
             spdlog::error("[kraken-exec] SNI setup failed");
             scheduleReconnect();
             return;
         }
 
-        ws_.next_layer().handshake(ssl::stream_base::client);
-        ws_.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        ws_->next_layer().handshake(ssl::stream_base::client);
+        ws_->set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
             req.set(beast::http::field::user_agent, "hft-scanner-exec/0.1");
         }));
-        ws_.handshake("ws-auth.kraken.com", "/v2");
+        beast::get_lowest_layer(*ws_).expires_after(std::chrono::seconds(10));
+        ws_->handshake("ws-auth.kraken.com", "/v2");
 
-        connected_ = true;
+        connected_.store(true, std::memory_order_relaxed);
         spdlog::info("[kraken-exec] connected (authenticated)");
         backoff_.reset();
 
         subscribeExecutions();
         scheduleTokenRefresh();
+        // Do not let the handshake deadline leak into the long-lived read
+        // loop (it would abort every connection after 10 seconds).
+        beast::get_lowest_layer(*ws_).expires_never();
         doRead();
     } catch (const std::exception& e) {
         spdlog::error("[kraken-exec] connect failed: {}", e.what());
@@ -177,7 +199,7 @@ void KrakenExecutionClient::subscribeExecutions() {
     std::string sub = R"({"method":"subscribe","params":{"channel":"executions","token":")" +
                        token + R"(","snap_orders":false}})";
     try {
-        ws_.write(net::buffer(sub));
+        ws_->write(net::buffer(sub));
         spdlog::info("[kraken-exec] subscribed to executions channel");
     } catch (const std::exception& e) {
         spdlog::error("[kraken-exec] failed to subscribe to executions: {}", e.what());
@@ -185,10 +207,10 @@ void KrakenExecutionClient::subscribeExecutions() {
 }
 
 void KrakenExecutionClient::doRead() {
-    ws_.async_read(buffer_, [this](beast::error_code ec, std::size_t) {
+    ws_->async_read(buffer_, [this](beast::error_code ec, std::size_t) {
         if (ec) {
-            connected_ = false;
-            if (!stopping_) {
+            connected_.store(false, std::memory_order_relaxed);
+            if (!stopping_.load(std::memory_order_relaxed)) {
                 spdlog::warn("[kraken-exec] read error: {} -- reconnecting", ec.message());
                 scheduleReconnect();
             }
@@ -209,12 +231,12 @@ void KrakenExecutionClient::doRead() {
 }
 
 void KrakenExecutionClient::scheduleReconnect() {
-    if (stopping_) return;
+    if (stopping_.load(std::memory_order_relaxed)) return;
     auto delay = backoff_.next();
     spdlog::info("[kraken-exec] reconnecting in {}ms", delay.count());
     auto timer = std::make_shared<net::steady_timer>(ioc_, delay);
     timer->async_wait([this, timer](beast::error_code) {
-        if (stopping_) return;
+        if (stopping_.load(std::memory_order_relaxed)) return;
         // Token may have expired if this reconnect follows a long outage
         // (Kraken tokens are documented as valid for 15 minutes) --
         // re-fetching here rather than reusing token_ is deliberate.
@@ -223,11 +245,11 @@ void KrakenExecutionClient::scheduleReconnect() {
 }
 
 void KrakenExecutionClient::scheduleTokenRefresh(std::chrono::steady_clock::duration delay) {
-    if (stopping_) return;
+    if (stopping_.load(std::memory_order_relaxed)) return;
     if (!token_refresh_timer_) token_refresh_timer_ = std::make_unique<net::steady_timer>(ioc_);
     token_refresh_timer_->expires_after(delay);
     token_refresh_timer_->async_wait([this](beast::error_code ec) {
-        if (ec || stopping_) return;
+        if (ec || stopping_.load(std::memory_order_relaxed)) return;
         refreshTokenAsync();
     });
 }
@@ -235,7 +257,7 @@ void KrakenExecutionClient::scheduleTokenRefresh(std::chrono::steady_clock::dura
 void KrakenExecutionClient::refreshTokenAsync() {
     // GetWebSocketsToken is synchronous REST. Run it off the I/O thread so
     // the executions stream and its order updates never stall for a refresh.
-    std::thread([this] {
+    background_tasks_.run([this] {
         std::string body = signedRestPost("/0/private/GetWebSocketsToken", "");
         if (body.empty()) {
             // Deliberately a short retry here, NOT the normal 10-minute
@@ -270,12 +292,12 @@ void KrakenExecutionClient::refreshTokenAsync() {
             return;
         }
         net::post(ioc_, [this] { scheduleTokenRefresh(); }); // success -- back to normal 10-min cadence
-    }).detach();
+    });
 }
 
 void KrakenExecutionClient::sendCancelOrder(uint32_t userref) {
     net::post(ioc_, [this, userref] {
-        if (!connected_) return;
+        if (!connected_.load(std::memory_order_relaxed)) return;
         std::string token;
         {
             std::lock_guard lock(token_mutex_);
@@ -285,7 +307,7 @@ void KrakenExecutionClient::sendCancelOrder(uint32_t userref) {
 
         std::string json = buildKrakenCancelOrderJson(userref, token);
         try {
-            ws_.write(net::buffer(json));
+            ws_->write(net::buffer(json));
             spdlog::info("[kraken-exec] sent best-effort cancel for userref={}", userref);
         } catch (const std::exception& e) {
             spdlog::warn("[kraken-exec] failed to send cancel for userref={}: {}", userref,
@@ -297,7 +319,7 @@ void KrakenExecutionClient::sendCancelOrder(uint32_t userref) {
 bool KrakenExecutionClient::placeMarketOrder(const std::string& client_order_id,
                                               const std::string& symbol, OrderSide side,
                                               double quantity) {
-    if (!connected_) {
+    if (!connected_.load(std::memory_order_relaxed)) {
         spdlog::error("[kraken-exec] placeMarketOrder({}) called while not connected",
                       client_order_id);
         return false;
@@ -315,7 +337,7 @@ bool KrakenExecutionClient::placeMarketOrder(const std::string& client_order_id,
     std::string json = buildKrakenAddOrderJson(userref, client_order_id, symbol, side, quantity, token);
 
     try {
-        ws_.write(net::buffer(json));
+        ws_->write(net::buffer(json));
         return true;
     } catch (const std::exception& e) {
         spdlog::error("[kraken-exec] failed to send add_order for {}: {}", client_order_id,
@@ -363,7 +385,7 @@ void KrakenExecutionClient::queryOrderStatusAsync(const std::string& client_orde
         userref = it->second;
     }
 
-    std::thread([this, client_order_id, userref] {
+    background_tasks_.run([this, client_order_id, userref] {
         std::string userref_filter = "userref=" + std::to_string(userref);
 
         // Deliberately two separate, unambiguous calls (OpenOrders then
@@ -451,13 +473,15 @@ void KrakenExecutionClient::queryOrderStatusAsync(const std::string& client_orde
                           "for {}: {}",
                           client_order_id, e.what());
         }
-    }).detach();
+    });
 }
 
 void KrakenExecutionClient::queryBalancesAsync(const std::string& base_asset,
                                                 const std::string& quote_asset,
                                                 BalanceCallback callback) {
-    std::thread([this, base_asset, quote_asset, callback = std::move(callback)] {
+    // Copy the callback so the caller still gets a failure notification if
+    // shutdown has already begun and run() refuses the task.
+    const bool started = background_tasks_.run([this, base_asset, quote_asset, callback] {
         const std::string body = signedRestPost("/0/private/Balance", "");
         if (body.empty()) {
             callback(std::nullopt);
@@ -480,7 +504,10 @@ void KrakenExecutionClient::queryBalancesAsync(const std::string& base_asset,
             spdlog::error("[inventory] Kraken account reconciliation threw: {}", e.what());
             callback(std::nullopt);
         }
-    }).detach();
+    });
+    if (!started) {
+        callback(std::nullopt);
+    }
 }
 
 } // namespace hft

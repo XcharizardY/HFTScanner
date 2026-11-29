@@ -13,8 +13,8 @@ namespace hft {
 // after popping these off a queue.
 struct OrderEvent {
     std::string client_order_id;
-    ExchangeId exchange;
-    OrderState state;
+    ExchangeId exchange = ExchangeId::Binance; // producers always overwrite
+    OrderState state = OrderState::New;
 
     // Incremental fill this specific event represents (0 for a pure
     // state-change event like Rejected/Acknowledged with no fill).
