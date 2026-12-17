@@ -2,17 +2,31 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <utility>
 
 namespace hft {
 
+namespace {
+
+bool isTerminal(OrderState state) {
+    return state == OrderState::Filled || state == OrderState::Rejected ||
+           state == OrderState::Canceled || state == OrderState::Expired;
+}
+
+} // namespace
+
 ExecutionEngine::ExecutionEngine(IExecutionClient& binance_client, IExecutionClient& kraken_client,
                                   RiskManager& risk_manager,
-                                  moodycamel::ConcurrentQueue<OrderEvent>& order_event_queue)
+                                  moodycamel::ConcurrentQueue<OrderEvent>& order_event_queue,
+                                  Config config)
     : binance_client_(binance_client),
       kraken_client_(kraken_client),
       risk_manager_(risk_manager),
-      order_event_queue_(order_event_queue) {}
+      order_event_queue_(order_event_queue),
+      config_(config) {}
 
 IExecutionClient& ExecutionEngine::clientFor(ExchangeId id) {
     return id == ExchangeId::Binance ? binance_client_ : kraken_client_;
@@ -20,12 +34,15 @@ IExecutionClient& ExecutionEngine::clientFor(ExchangeId id) {
 
 void ExecutionEngine::tryExecuteArbitrage(ExchangeId buy_exchange, const std::string& buy_symbol,
                                            ExchangeId sell_exchange, const std::string& sell_symbol,
-                                           double price, double quantity) {
-    double notional = price * quantity;
+                                           double buy_price, double sell_price, double quantity) {
+    const double buy_notional = buy_price * quantity;
+    const double sell_notional = sell_price * quantity;
+    const double total_notional = buy_notional + sell_notional;
 
     if (inventory_) {
         std::string reject_reason;
-        if (!inventory_->approve(buy_exchange, sell_exchange, quantity, notional, &reject_reason)) {
+        if (!inventory_->approve(buy_exchange, sell_exchange, quantity, buy_notional,
+                                 &reject_reason)) {
             spdlog::info("arb opportunity declined by inventory manager: {}", reject_reason);
             return;
         }
@@ -35,9 +52,11 @@ void ExecutionEngine::tryExecuteArbitrage(ExchangeId buy_exchange, const std::st
     // notional block (not two separate half-size approvals), since a
     // world where only one leg is risk-approved isn't a world where we
     // want to fire either -- a lone unhedged leg is exactly the outcome
-    // we're trying to avoid.
+    // we're trying to avoid. The block must include BOTH legs' notional:
+    // the previous version approved one leg's notional but then reserved
+    // two, effectively letting the cap permit twice what it stated.
     std::string reject_reason;
-    if (!risk_manager_.approve(notional, &reject_reason)) {
+    if (!risk_manager_.approve(total_notional, &reject_reason)) {
         spdlog::info("arb opportunity declined by risk manager: {}", reject_reason);
         return;
     }
@@ -56,29 +75,37 @@ void ExecutionEngine::tryExecuteArbitrage(ExchangeId buy_exchange, const std::st
         attempts_[buy_id] = attempt;
     }
 
-    risk_manager_.onOrderOpened(buy_id, price * quantity);
-    risk_manager_.onOrderOpened(sell_id, price * quantity);
+    // Pass requested_qty so onFill()/onOrderClosed() can convert the
+    // reserved notional to actual fill notional proportionally instead of
+    // holding the whole reservation until the order closes.
+    risk_manager_.onOrderOpened(buy_id, buy_notional, quantity);
+    risk_manager_.onOrderOpened(sell_id, sell_notional, quantity);
 
     spdlog::warn("firing arb attempt {}: BUY {} {} @ {} on {} / SELL {} {} @ {} on {}", buy_id,
-                 quantity, buy_symbol, price, buy_exchange == ExchangeId::Binance ? "Binance" : "Kraken",
-                 quantity, sell_symbol, price,
-                 sell_exchange == ExchangeId::Binance ? "Binance" : "Kraken");
+                 quantity, buy_symbol, buy_price,
+                 buy_exchange == ExchangeId::Binance ? "Binance" : "Kraken", quantity, sell_symbol,
+                 sell_price, sell_exchange == ExchangeId::Binance ? "Binance" : "Kraken");
 
-    bool buy_dispatched =
+    // If the buy leg couldn't even be dispatched (not connected/
+    // authenticated), don't fire the sell leg at all -- sending it anyway
+    // would open exactly the lone unhedged position this engine exists to
+    // avoid. Synthesize Rejected immediately rather than waiting on a
+    // timeout; we already know the outcome.
+    const bool buy_dispatched =
         clientFor(buy_exchange).placeMarketOrder(buy_id, buy_symbol, OrderSide::Buy, quantity);
-    bool sell_dispatched =
-        clientFor(sell_exchange).placeMarketOrder(sell_id, sell_symbol, OrderSide::Sell, quantity);
-
-    // If either leg couldn't even be dispatched (not connected/
-    // authenticated), synthesize the Rejected event immediately rather
-    // than waiting on a timeout -- we already know the outcome.
     if (!buy_dispatched) {
         onOrderEvent(OrderEvent{buy_id, buy_exchange, OrderState::Rejected, 0, 0,
-                                 "failed to dispatch"});
+                                "failed to dispatch"});
+        onOrderEvent(OrderEvent{sell_id, sell_exchange, OrderState::Rejected, 0, 0,
+                                "buy leg failed to dispatch; sell leg not sent"});
+        return;
     }
+
+    const bool sell_dispatched =
+        clientFor(sell_exchange).placeMarketOrder(sell_id, sell_symbol, OrderSide::Sell, quantity);
     if (!sell_dispatched) {
         onOrderEvent(OrderEvent{sell_id, sell_exchange, OrderState::Rejected, 0, 0,
-                                 "failed to dispatch"});
+                                "failed to dispatch"});
     }
 }
 
@@ -93,6 +120,36 @@ void ExecutionEngine::pollEvents() {
 
 void ExecutionEngine::onOrderEvent(const OrderEvent& ev) {
     std::lock_guard lock(mutex_);
+
+    // Flatten orders are tracked separately from arbitrage attempts --
+    // they are one-shot risk-reducing orders, not a second attempt to
+    // evaluate for further legging. Handle them first so their fills and
+    // failures are visible instead of falling into the "unknown
+    // client_order_id" warning path.
+    auto flat_it = flatten_orders_.find(ev.client_order_id);
+    if (flat_it != flatten_orders_.end()) {
+        FlattenOrder& flat = flat_it->second;
+        flat.state = ev.state;
+
+        if (ev.filled_qty_delta > 0.0) {
+            flat.filled_qty += ev.filled_qty_delta;
+            if (!std::isfinite(ev.fill_price) || ev.fill_price <= 0.0) {
+                spdlog::warn("flatten order {} filled without a usable price ({})",
+                             ev.client_order_id, ev.fill_price);
+            }
+        }
+
+        if (isTerminal(ev.state)) {
+            const bool rejected = (ev.state == OrderState::Rejected);
+            flatten_orders_.erase(flat_it);
+            risk_manager_.onOrderClosed(ev.client_order_id, rejected);
+            if (rejected) {
+                throw RiskKillSwitch("flatten order " + ev.client_order_id +
+                                     " was rejected: " + ev.reject_reason);
+            }
+        }
+        return;
+    }
 
     auto att_it = order_to_attempt_.find(ev.client_order_id);
     if (att_it == order_to_attempt_.end()) {
@@ -109,9 +166,14 @@ void ExecutionEngine::onOrderEvent(const OrderEvent& ev) {
     leg.state = ev.state;
     leg.filled_qty += ev.filled_qty_delta;
 
+    // Convert the reservation for this fill to its actual notional. This
+    // is what makes post-fill slippage visible to the exposure ceiling.
+    if (ev.filled_qty_delta > 0.0) {
+        risk_manager_.onFill(leg.client_order_id, ev.filled_qty_delta, ev.fill_price);
+    }
+
     bool was_rejected = (ev.state == OrderState::Rejected);
-    if (leg.state == OrderState::Filled || leg.state == OrderState::Rejected ||
-        leg.state == OrderState::Canceled || leg.state == OrderState::Expired) {
+    if (isTerminal(leg.state)) {
         risk_manager_.onOrderClosed(leg.client_order_id, was_rejected);
         // onOrderClosed() may throw RiskKillSwitch (max_consecutive_rejects)
         // -- deliberately let it propagate out of onOrderEvent() to
@@ -123,106 +185,151 @@ void ExecutionEngine::onOrderEvent(const OrderEvent& ev) {
 }
 
 void ExecutionEngine::evaluateAttempt(Attempt& attempt) {
-    auto isDone = [](const Leg& l) {
-        return l.state == OrderState::Filled || l.state == OrderState::Rejected ||
-               l.state == OrderState::Canceled || l.state == OrderState::Expired;
-    };
+    const bool buy_done = isTerminal(attempt.buy_leg.state);
+    const bool sell_done = isTerminal(attempt.sell_leg.state);
+    if (!(buy_done && sell_done)) return;
 
-    bool buy_done = isDone(attempt.buy_leg);
-    bool sell_done = isDone(attempt.sell_leg);
+    // Both legs are terminal. If they filled unequal quantities, only
+    // the DIFFERENCE is unhedged. Flattening the over-filled leg's whole
+    // filled_qty (as a previous version did) would over-trade by the
+    // hedged portion and leave the position flipped the other way.
+    const double buy_filled = attempt.buy_leg.filled_qty;
+    const double sell_filled = attempt.sell_leg.filled_qty;
+    const bool buy_has_unhedged_fill = buy_filled > 0.0 && sell_filled < buy_filled;
+    const bool sell_has_unhedged_fill = sell_filled > 0.0 && buy_filled < sell_filled;
 
-    // Both legs filled (fully or partially) and nothing left pending on
-    // the other side: this is the clean, intended outcome. Nothing to
-    // flatten -- whatever filled on each side is the position we wanted.
-    if (buy_done && sell_done) {
-        bool buy_has_unhedged_fill = attempt.buy_leg.filled_qty > 0 && attempt.sell_leg.filled_qty <
-                                                                            attempt.buy_leg.filled_qty;
-        bool sell_has_unhedged_fill = attempt.sell_leg.filled_qty > 0 &&
-                                       attempt.buy_leg.filled_qty < attempt.sell_leg.filled_qty;
-
-        if (buy_has_unhedged_fill && !attempt.buy_leg.flatten_fired) {
-            spdlog::critical(
-                "LEGGED: buy leg {} filled {} but sell leg {} only filled {} -- flattening",
-                attempt.buy_leg.client_order_id, attempt.buy_leg.filled_qty,
-                attempt.sell_leg.client_order_id, attempt.sell_leg.filled_qty);
-            flattenLeg(attempt.buy_leg);
-        }
-        if (sell_has_unhedged_fill && !attempt.sell_leg.flatten_fired) {
-            spdlog::critical(
-                "LEGGED: sell leg {} filled {} but buy leg {} only filled {} -- flattening",
-                attempt.sell_leg.client_order_id, attempt.sell_leg.filled_qty,
-                attempt.buy_leg.client_order_id, attempt.buy_leg.filled_qty);
-            flattenLeg(attempt.sell_leg);
-        }
-
-        // Erase unconditionally once both legs are done, whether or not a
-        // flatten was needed -- there's nothing further for this attempt
-        // object to track either way. (A flatten order itself is
-        // deliberately fire-and-forget, not re-attached to this attempt --
-        // see flattenLeg()'s comment -- so waiting for it to resolve
-        // before erasing here isn't an option; leaving the attempt in the
-        // map after this point would just leak forever on every legging
-        // event, which is exactly the kind of slow, easy-to-miss bug that
-        // matters in a long-running process.)
-        std::string buy_id = attempt.buy_leg.client_order_id;
-        std::string sell_id = attempt.sell_leg.client_order_id;
-        order_to_attempt_.erase(buy_id);
-        order_to_attempt_.erase(sell_id);
-        attempts_.erase(buy_id);
+    bool flatten_failed = false;
+    if (buy_has_unhedged_fill && !attempt.buy_leg.flatten_fired) {
+        const double excess = buy_filled - sell_filled;
+        spdlog::critical(
+            "LEGGED: buy leg {} filled {} but sell leg {} only filled {} -- flattening excess "
+            "{}",
+            attempt.buy_leg.client_order_id, buy_filled, attempt.sell_leg.client_order_id,
+            sell_filled, excess);
+        flatten_failed = !flattenLeg(attempt.buy_leg, excess);
     }
-    // If only one leg is done, we deliberately do NOT act yet --
-    // checkAttemptTimeouts() (called periodically from the strategy loop,
-    // not from this event-driven path) is what handles "one leg resolved,
-    // the other hasn't, and it's been too long." See its comment for why
-    // that's a separate, time-based check rather than something triggered
-    // here.
+    if (sell_has_unhedged_fill && !attempt.sell_leg.flatten_fired) {
+        const double excess = sell_filled - buy_filled;
+        spdlog::critical(
+            "LEGGED: sell leg {} filled {} but buy leg {} only filled {} -- flattening excess "
+            "{}",
+            attempt.sell_leg.client_order_id, sell_filled, attempt.buy_leg.client_order_id,
+            buy_filled, excess);
+        if (!flattenLeg(attempt.sell_leg, excess)) flatten_failed = true;
+    }
+
+    // Erase unconditionally once both legs are done, whether or not a
+    // flatten was needed. Flatten orders now have their own tracking in
+    // flatten_orders_, so there's nothing further for this attempt object
+    // to track. Capture IDs before erasing the map entry.
+    const std::string buy_id = attempt.buy_leg.client_order_id;
+    const std::string sell_id = attempt.sell_leg.client_order_id;
+    order_to_attempt_.erase(buy_id);
+    order_to_attempt_.erase(sell_id);
+    attempts_.erase(buy_id);
+
+    if (flatten_failed) {
+        throw RiskKillSwitch("flatten order for arb attempt " + buy_id +
+                             " could not be dispatched -- position remains exposed");
+    }
 }
 
-void ExecutionEngine::flattenLeg(Leg& leg) {
+bool ExecutionEngine::flattenLeg(Leg& leg, double quantity) {
     leg.flatten_fired = true;
-    OrderSide opposite = (leg.side == OrderSide::Buy) ? OrderSide::Sell : OrderSide::Buy;
-    std::string flatten_id = id_gen_.next();
+    if (!(quantity > 0.0) || !std::isfinite(quantity)) {
+        spdlog::critical("flatten requested for {} with invalid quantity {} -- not sending", leg.symbol,
+                         quantity);
+        return true;
+    }
 
-    spdlog::critical("flattening {} {} on {} via {} {} (order {})", leg.filled_qty, leg.symbol,
-                      leg.exchange == ExchangeId::Binance ? "Binance" : "Kraken",
-                      toString(opposite), leg.filled_qty, flatten_id);
+    const OrderSide opposite = (leg.side == OrderSide::Buy) ? OrderSide::Sell : OrderSide::Buy;
+    const std::string flatten_id = id_gen_.next();
+
+    FlattenOrder flat;
+    flat.client_order_id = flatten_id;
+    flat.exchange = leg.exchange;
+    flat.symbol = leg.symbol;
+    flat.side = opposite;
+    flat.quantity = quantity;
+    flat.state = OrderState::New;
+    flat.started_at = std::chrono::steady_clock::now();
+    flatten_orders_[flatten_id] = std::move(flat);
+
+    spdlog::critical("flattening excess {} {} on {} via {} (order {})", quantity, leg.symbol,
+                     leg.exchange == ExchangeId::Binance ? "Binance" : "Kraken",
+                     toString(opposite), flatten_id);
 
     // Note: this flatten order is deliberately NOT put through
     // RiskManager::approve() -- by the time we're here, the capital is
     // already deployed (the original leg filled); the flatten is
     // reducing risk, not adding it, and gating it on the same notional
     // cap that may have just been consumed by the attempt itself could
-    // block the one thing that's supposed to get us back to flat. It IS
-    // still tracked via onOrderOpened/onOrderClosed so RiskManager's
-    // exposure accounting stays accurate.
-    risk_manager_.onOrderOpened(flatten_id, 0.0); // notional tracked via adjustExposure on fill instead
-    clientFor(leg.exchange).placeMarketOrder(flatten_id, leg.symbol, opposite, leg.filled_qty);
-    // The flatten order's own OrderEvents will arrive through the normal
-    // onOrderEvent() path, but won't match any attempt in
-    // order_to_attempt_ (it's untracked there by design -- flattening is
-    // a one-shot fire, not something we want to recursively re-evaluate
-    // for further legging). Its fill/reject is logged via the "unknown
-    // client_order_id" warning path, which is a bit noisy but keeps the
-    // attempt bookkeeping simple; tightening this up (e.g. a separate
-    // flatten-tracking map with alerting if the flatten itself fails) is
-    // worth doing before this handles real capital.
+    // block the one thing that's supposed to get us back to flat. It is
+    // still tracked via onOrderOpened/onOrderClosed (at zero notional, so
+    // it doesn't consume capacity or distort exposure) and via
+    // flatten_orders_ so its fills and any rejection are visible.
+    risk_manager_.onOrderOpened(flatten_id, 0.0);
+
+    const bool dispatched = clientFor(leg.exchange).placeMarketOrder(flatten_id, leg.symbol,
+                                                                     opposite, quantity);
+    if (!dispatched) {
+        spdlog::critical(
+            "flatten order {} ({} {} on {}) could not be dispatched -- the unhedged position "
+            "remains open; escalating",
+            flatten_id, toString(opposite), quantity, leg.symbol);
+        flatten_orders_.erase(flatten_id);
+        risk_manager_.onOrderClosed(flatten_id, true);
+        return false;
+    }
+    return true;
 }
 
 void ExecutionEngine::checkAttemptTimeouts() {
     std::lock_guard lock(mutex_);
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
 
     for (auto& [id, attempt] : attempts_) {
-        if (now - attempt.started_at < kAttemptTimeout) continue;
+        if (now - attempt.started_at < config_.attempt_timeout) continue;
 
-        auto isDone = [](const Leg& l) {
-            return l.state == OrderState::Filled || l.state == OrderState::Rejected ||
-                   l.state == OrderState::Canceled || l.state == OrderState::Expired;
-        };
-        bool buy_done = isDone(attempt.buy_leg);
-        bool sell_done = isDone(attempt.sell_leg);
+        const bool buy_done = isTerminal(attempt.buy_leg.state);
+        const bool sell_done = isTerminal(attempt.sell_leg.state);
+        if (buy_done && sell_done) continue; // evaluateAttempt should have erased this
 
-        if (buy_done == sell_done) continue;
+        if (!buy_done && !sell_done) {
+            // A previous version skipped whenever buy_done == sell_done,
+            // leaving attempts whose BOTH acks/fills were dropped stuck
+            // forever: no timeout, no reconciliation, and two open-order
+            // slots leaked. Reconcile both legs; if that is inconclusive,
+            // escalate like the one-stuck-leg case.
+            if (!attempt.reconciliation_requested) {
+                spdlog::warn(
+                    "attempt {} has BOTH legs unresolved after {}ms -- querying {} and {} "
+                    "directly before deciding",
+                    id, config_.attempt_timeout.count(), attempt.buy_leg.client_order_id,
+                    attempt.sell_leg.client_order_id);
+                attempt.reconciliation_requested = true;
+                attempt.reconciliation_started_at = now;
+                clientFor(attempt.buy_leg.exchange)
+                    .queryOrderStatusAsync(attempt.buy_leg.client_order_id,
+                                           attempt.buy_leg.symbol);
+                clientFor(attempt.sell_leg.exchange)
+                    .queryOrderStatusAsync(attempt.sell_leg.client_order_id,
+                                           attempt.sell_leg.symbol);
+                continue;
+            }
+            if (now - attempt.reconciliation_started_at < config_.reconciliation_timeout) {
+                continue;
+            }
+            spdlog::critical(
+                "attempt {} has both legs unresolved {}ms after querying both exchanges "
+                "directly (buy={} sell={}) -- reconciliation did not clear this up, treating "
+                "as fatal rather than guessing at an unwind",
+                id, config_.reconciliation_timeout.count(), toString(attempt.buy_leg.state),
+                toString(attempt.sell_leg.state));
+            throw RiskKillSwitch("arb attempt " + id +
+                                 " had both legs unresolved past timeout even after "
+                                 "reconciliation");
+        }
 
         Leg& stuck_leg = buy_done ? attempt.sell_leg : attempt.buy_leg;
 
@@ -230,7 +337,7 @@ void ExecutionEngine::checkAttemptTimeouts() {
             spdlog::warn(
                 "attempt {} has leg {} unresolved after {}ms -- querying {} directly before "
                 "deciding (dropped ack is the common case, not a genuinely stuck order)",
-                id, stuck_leg.client_order_id, kAttemptTimeout.count(),
+                id, stuck_leg.client_order_id, config_.attempt_timeout.count(),
                 stuck_leg.exchange == ExchangeId::Binance ? "Binance" : "Kraken");
             attempt.reconciliation_requested = true;
             attempt.reconciliation_started_at = now;
@@ -239,7 +346,7 @@ void ExecutionEngine::checkAttemptTimeouts() {
             continue;
         }
 
-        if (now - attempt.reconciliation_started_at < kReconciliationTimeout) {
+        if (now - attempt.reconciliation_started_at < config_.reconciliation_timeout) {
             continue;
         }
 
@@ -247,12 +354,37 @@ void ExecutionEngine::checkAttemptTimeouts() {
             "attempt {} leg {} still unresolved {}ms after querying {} directly (buy={} "
             "sell={}) -- reconciliation did not clear this up, treating as fatal rather than "
             "guessing at an unwind",
-            id, stuck_leg.client_order_id, kReconciliationTimeout.count(),
+            id, stuck_leg.client_order_id, config_.reconciliation_timeout.count(),
             stuck_leg.exchange == ExchangeId::Binance ? "Binance" : "Kraken",
             toString(attempt.buy_leg.state), toString(attempt.sell_leg.state));
 
         throw RiskKillSwitch("arb attempt " + id +
                              " had a leg unresolved past timeout even after reconciliation");
+    }
+
+    // A flatten that never resolves is at least as dangerous as a stuck
+    // arbitrage leg; give it the same query-then-escalate treatment.
+    for (auto& [id, flat] : flatten_orders_) {
+        if (now - flat.started_at < config_.attempt_timeout) continue;
+
+        if (!flat.reconciliation_requested) {
+            spdlog::warn("flatten order {} ({}) unresolved after {}ms -- querying {} directly",
+                         id, flat.symbol, config_.attempt_timeout.count(),
+                         flat.exchange == ExchangeId::Binance ? "Binance" : "Kraken");
+            flat.reconciliation_requested = true;
+            flat.reconciliation_started_at = now;
+            clientFor(flat.exchange).queryOrderStatusAsync(flat.client_order_id, flat.symbol);
+            continue;
+        }
+        if (now - flat.reconciliation_started_at < config_.reconciliation_timeout) continue;
+
+        spdlog::critical(
+            "flatten order {} ({}) still unresolved {}ms after querying {} directly -- "
+            "treating as fatal rather than leaving the position unhedged",
+            id, flat.symbol, config_.reconciliation_timeout.count(),
+            flat.exchange == ExchangeId::Binance ? "Binance" : "Kraken");
+        throw RiskKillSwitch("flatten order " + id +
+                             " unresolved past timeout even after reconciliation");
     }
 }
 

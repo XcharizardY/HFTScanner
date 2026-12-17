@@ -1,11 +1,14 @@
 #include "KrakenExecutionClient.hpp"
 
 #include <boost/asio/connect.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/beast/http.hpp>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <future>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -21,6 +24,50 @@ KrakenExecutionClient::KrakenExecutionClient(std::string api_key, std::string ap
     : api_key_(std::move(api_key)), api_secret_(std::move(api_secret)), out_queue_(out_queue) {}
 
 void KrakenExecutionClient::pushEvent(OrderEvent ev) { out_queue_.enqueue(std::move(ev)); }
+
+bool KrakenExecutionClient::writeOnIoThread(std::string payload) {
+    if (stopping_.load(std::memory_order_relaxed) ||
+        !connected_.load(std::memory_order_relaxed) || ioc_.stopped()) {
+        return false;
+    }
+
+    auto promise = std::make_shared<std::promise<bool>>();
+    auto future = promise->get_future();
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+
+    // Every ws_ access -- the read loop, this write, and doConnect()'s
+    // ws_.reset()/emplace() on reconnect -- must happen on ioc_'s single
+    // thread. placeMarketOrder() is called from the strategy thread; writing
+    // ws_ directly from there raced with reconnects replacing ws_ and with
+    // other writes.
+    net::dispatch(ioc_, [this, payload = std::move(payload), promise, cancelled] {
+        bool ok = false;
+        if (!cancelled->load(std::memory_order_relaxed) &&
+            connected_.load(std::memory_order_relaxed) && ws_) {
+            try {
+                ws_->write(net::buffer(payload));
+                ok = true;
+            } catch (const std::exception& e) {
+                spdlog::error("[kraken-exec] WebSocket write failed: {}", e.what());
+            }
+        }
+        try {
+            promise->set_value(ok);
+        } catch (const std::future_error&) {
+            // Caller gave up waiting; nothing to deliver.
+        }
+    });
+
+    // The I/O thread only runs non-blocking handlers, so this normally
+    // completes in microseconds. Bound the wait so a stopped/stalled
+    // io_context cannot hang the strategy thread forever.
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        cancelled->store(true, std::memory_order_relaxed);
+        spdlog::error("[kraken-exec] timed out waiting for I/O thread to send request");
+        return false;
+    }
+    return future.get();
+}
 
 uint32_t KrakenExecutionClient::allocateUserref(const std::string& client_order_id) {
     uint32_t userref = next_userref_.fetch_add(1, std::memory_order_relaxed);
@@ -336,14 +383,11 @@ bool KrakenExecutionClient::placeMarketOrder(const std::string& client_order_id,
 
     std::string json = buildKrakenAddOrderJson(userref, client_order_id, symbol, side, quantity, token);
 
-    try {
-        ws_->write(net::buffer(json));
-        return true;
-    } catch (const std::exception& e) {
-        spdlog::error("[kraken-exec] failed to send add_order for {}: {}", client_order_id,
-                      e.what());
+    if (!writeOnIoThread(std::move(json))) {
+        spdlog::error("[kraken-exec] failed to send add_order for {}", client_order_id);
         return false;
     }
+    return true;
 }
 
 void KrakenExecutionClient::parseMessage(std::string_view payload) {

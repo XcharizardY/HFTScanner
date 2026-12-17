@@ -25,22 +25,31 @@ void ArbitrageEngine::run() {
     std::array<MarketEvent, kBatchSize> batch;
 
     while (running_) {
-        size_t n = queue_.try_dequeue_bulk(batch.begin(), kBatchSize);
-        if (n == 0) {
-            if (config_.busy_spin) cpuRelax();
-            else std::this_thread::yield();
-            continue;
+        const size_t n = queue_.try_dequeue_bulk(batch.begin(), kBatchSize);
+        if (n != 0) {
+            for (size_t i = 0; i < n; ++i) {
+                handleEvent(batch[i]);
+            }
+            checkResyncs();
+            checkArbitrage();
+        } else {
+            // Still act on externally flagged resyncs even when the feed
+            // is quiet.
+            checkResyncs();
         }
 
-        for (size_t i = 0; i < n; ++i) {
-            handleEvent(batch[i]);
-        }
-
-        checkResyncs();
-        checkArbitrage();
+        // Execution housekeeping must run on every loop tick, not only
+        // when a market-data batch arrived: a dropped ack/fill or a dead
+        // feed otherwise leaves order events unread and leg timeouts
+        // unfired exactly when they matter most.
         if (execution_engine_) {
             execution_engine_->pollEvents();
             execution_engine_->checkAttemptTimeouts();
+        }
+
+        if (n == 0) {
+            if (config_.busy_spin) cpuRelax();
+            else std::this_thread::yield();
         }
     }
 }
@@ -160,7 +169,7 @@ void ArbitrageEngine::evaluateDirection(const char* label, ExchangeId buy_exchan
     if (execution_engine_) {
         execution_engine_->tryExecuteArbitrage(buy_exchange, buy_book.symbol(), sell_exchange,
                                                 sell_book.symbol(), buy_vwap->average_price,
-                                                quantity);
+                                                sell_vwap->average_price, quantity);
     }
 }
 

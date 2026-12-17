@@ -209,3 +209,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(kraken_order_parsing_test PRIVATE -O2 -Wall -Wextra)
 endif()
 add_test(NAME kraken_order_parsing_test COMMAND kraken_order_parsing_test)
+
+add_executable(execution_engine_test
+    tests/execution_engine_test.cpp
+    src/ExecutionEngine.cpp
+    src/RiskManager.cpp
+    src/OrderTypes.cpp
+    src/InventoryManager.cpp
+)
+target_include_directories(execution_engine_test PRIVATE include)
+target_link_libraries(execution_engine_test PRIVATE spdlog::spdlog concurrentqueue)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(execution_engine_test PRIVATE -O2 -Wall -Wextra)
+endif()
+add_test(NAME execution_engine_test COMMAND execution_engine_test)

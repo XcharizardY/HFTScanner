@@ -103,15 +103,19 @@ against.
 its own `client_order_id`, and watches for the dangerous case: one leg
 fills, the other doesn't. If detected with both legs in a terminal state,
 it immediately fires an opposite-direction market order on the filled
-exchange to flatten (`flattenLeg()`).
+exchange to flatten only the unhedged excess (`abs(buy_filled -
+sell_filled)`, never the over-filled leg's whole quantity).
 
 If one leg is *still pending* after `kAttemptTimeout` (2s) while the
-other has resolved, `checkAttemptTimeouts()` doesn't assume the worst --
-it calls `IExecutionClient::queryOrderStatusAsync()` to ask the exchange
+other has resolved -- or if *both* legs are still pending -- `checkAttemptTimeouts()` doesn't assume the worst:
+it calls `IExecutionClient::queryOrderStatusAsync()` to ask the exchanges
 directly (REST, not the possibly-dropped WS stream), since the common
 cause of a "stuck" leg is a dropped ack/fill message, not a genuinely
 stuck order. Only if that reconciliation itself doesn't resolve within
 `kReconciliationTimeout` (3s) does it fall back to `RiskKillSwitch`.
+Flatten orders are tracked separately and get the same query-then-escalate
+timeout path; a flatten that cannot be dispatched or is rejected escalates
+immediately.
 
 **Kraken's reconciliation goes one step further.** Before concluding an
 order "not found in OpenOrders or ClosedOrders" is safe to treat as

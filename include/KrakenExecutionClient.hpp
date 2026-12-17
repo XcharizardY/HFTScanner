@@ -92,6 +92,11 @@ private:
     void parseMessage(std::string_view payload);
     void pushEvent(OrderEvent ev);
 
+    // Marshals a WebSocket text frame onto ioc_'s thread (the only thread
+    // allowed to touch ws_, which doConnect() replaces on reconnect) and
+    // waits a bounded time for the write result.
+    bool writeOnIoThread(std::string payload);
+
     // Fire-and-forget best-effort cancel, posted onto this client's own
     // io_context (ws_.write() is not safe to call from a foreign thread
     // concurrently with the read loop / other writes). Used by

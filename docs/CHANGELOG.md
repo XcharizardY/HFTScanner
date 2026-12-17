@@ -4,6 +4,50 @@ Chronological record of notable changes, especially real bugs found and
 fixed. For current architecture/design rationale, see `docs/DESIGN.md`.
 For current build/run instructions and status, see `README.md`.
 
+## 2026-12-17 -- Execution safety fixes
+
+Closed the highest-risk gaps between the risk gate and what actually
+reaches the exchange:
+
+1. **Execution housekeeping starved on a quiet feed.** `ArbitrageEngine`
+   only polled order events and ran `checkAttemptTimeouts()` when market
+   events arrived. A dropped ack or a dead feed left events unread and
+   leg timeouts unfired. Both now run on every loop iteration.
+2. **Two-leg risk accounting was off by ~2x.** `tryExecuteArbitrage()`
+   approved one leg's notional and then booked both, so a $50 cap
+   permitted ~$100. Approval now checks the combined two-leg notional, and
+   `RiskManager::onFill()` converts each filled portion of a reservation
+   to actual fill notional so slippage reaches the exposure ceiling (and
+   can trip the kill switch). Closing an order releases its complete
+   booked contribution once; partial fills, overfills, and fills at a
+   worse price are covered by tests.
+3. **Partial-fill flattening over-corrected.** `evaluateAttempt()` now
+   flattens only `abs(buy_filled - sell_filled)` on the over-filled leg,
+   not that leg's entire filled quantity (which left the position flipped
+   by the hedged amount).
+4. **Both-legs-pending attempts never timed out.** If acks/fills were
+   dropped on both legs, neither timeout branch fired and the attempt plus
+   two open-order slots leaked forever. Both legs are now reconciled
+   directly after the timeout, escalating to `RiskKillSwitch` if
+   inconclusive.
+5. **Flatten orders were fire-and-forget.** Flatten orders now have their
+   own lifecycle tracking: dispatch failure and exchange rejection escalate
+   immediately, and an unresolved flatten gets the same direct-query then
+   kill-switch timeout path as an arbitrage leg. A failed buy-leg dispatch
+   no longer fires the sell leg; both synthetic rejects release their risk
+   reservations.
+6. **Execution WebSocket writes raced with reconnects.** `placeMarketOrder()`
+   called `ws_->write()` from the strategy thread while the I/O thread could
+   replace `ws_` during reconnect (and while the read loop was active). Both
+   execution clients now marshal every write onto their `io_context` thread
+   via `writeOnIoThread()` with a bounded wait, and clean up request-id
+   correlation on failed dispatch.
+
+Tests added: `tests/execution_engine_test.cpp` (fake-client coverage of the
+two-leg gate, partial-fill flatten sizing, both-pending timeout, flatten
+dispatch failure/rejection/no-ack, and one-leg dispatch failures) plus new
+fill-accounting cases in `tests/risk_manager_test.cpp`.
+
 ## 2026-11-30 -- Codebase audit and robustness fixes
 
 Whole-tree review of the source, headers, tests, and build flags. The

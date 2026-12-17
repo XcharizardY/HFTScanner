@@ -73,6 +73,10 @@ private:
     void scheduleReconnect();
     void parseMessage(std::string_view payload);
     void pushEvent(OrderEvent ev);
+    // Marshals a WebSocket text frame onto ioc_'s thread (the only thread
+    // allowed to touch ws_, which doConnect() replaces on reconnect) and
+    // waits a bounded time for the write result.
+    bool writeOnIoThread(std::string payload);
 
     std::string api_key_;
     std::string api_secret_;

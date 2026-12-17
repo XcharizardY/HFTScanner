@@ -120,6 +120,63 @@ void testConsecutiveRejectsTripsKillSwitch() {
     check(!rm.isTripped(), "consecutive rejects: resetKillSwitch() re-arms the manager");
 }
 
+void testFillAdjustmentConvertsReservation() {
+    RiskLimits limits;
+    limits.max_open_orders = 1000;
+    limits.order_rate_burst = 1000;
+    limits.order_rate_per_sec = 1000;
+    limits.max_notional_exposure_usd = 5000.0;
+    RiskManager rm(limits);
+
+    // Two legs of 4 units @ 100 each = 400 reserved per leg.
+    rm.onOrderOpened("buy", 400.0, /*requested_qty=*/4.0);
+    rm.onOrderOpened("sell", 400.0, 4.0);
+    check(rm.currentExposureUsd() == 800.0,
+          "fill adjustment: two legs book combined 800 exposure");
+
+    // Buy leg fills at 110 (10% slippage): actual notional 440 replaces the
+    // 400 reservation for the filled quantity.
+    rm.onFill("buy", 4.0, 110.0);
+    check(rm.currentExposureUsd() == 840.0,
+          "fill adjustment: worse fill raises exposure by 40 (440 actual vs 400 reserved)");
+
+    // Closing the order releases its booked 440 exactly once; the other leg
+    // remains at 400.
+    rm.onOrderClosed("buy", false);
+    check(rm.currentExposureUsd() == 400.0,
+          "fill adjustment: closing filled order releases its actual booked notional");
+    check(rm.openOrderCount() == 1, "fill adjustment: closed order removed from ledger");
+
+    // Partial fill then cancel: exposure is released in full on close.
+    rm.onFill("sell", 1.5, 100.0);
+    check(rm.currentExposureUsd() == 400.0,
+          "fill adjustment: fill at reserved price leaves exposure unchanged");
+    rm.onOrderClosed("sell", false);
+    check(rm.currentExposureUsd() == 0.0,
+          "fill adjustment: closing partially filled order releases remaining reservation");
+}
+
+void testFillSlippageViaOnFillTripsKillSwitch() {
+    RiskLimits limits;
+    limits.max_open_orders = 1000;
+    limits.order_rate_burst = 1000;
+    limits.order_rate_per_sec = 1000;
+    limits.max_notional_exposure_usd = 500.0;
+    RiskManager rm(limits);
+
+    check(rm.approve(490.0), "onFill slippage: order approved under cap");
+    rm.onOrderOpened("a", 490.0, 4.9); // 100 per unit
+
+    bool threw = false;
+    try {
+        rm.onFill("a", 4.9, 105.0); // actual 514.5 > 500 cap
+    } catch (const RiskKillSwitch&) {
+        threw = true;
+    }
+    check(threw, "onFill slippage: slipped fill over cap throws RiskKillSwitch");
+    check(rm.isTripped(), "onFill slippage: kill switch is tripped");
+}
+
 void testFillSlippageTripsKillSwitch() {
     RiskLimits limits;
     limits.max_open_orders = 1000;
@@ -152,6 +209,8 @@ int main() {
     testRateLimit();
     testExposureCap();
     testConsecutiveRejectsTripsKillSwitch();
+    testFillAdjustmentConvertsReservation();
+    testFillSlippageViaOnFillTripsKillSwitch();
     testFillSlippageTripsKillSwitch();
 
     if (g_failures > 0) {

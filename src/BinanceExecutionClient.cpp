@@ -1,12 +1,15 @@
 #include "BinanceExecutionClient.hpp"
 
+#include <boost/asio/dispatch.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <utility>
@@ -46,6 +49,50 @@ BinanceExecutionClient::BinanceExecutionClient(std::string api_key, std::string 
 }
 
 void BinanceExecutionClient::pushEvent(OrderEvent ev) { out_queue_.enqueue(std::move(ev)); }
+
+bool BinanceExecutionClient::writeOnIoThread(std::string payload) {
+    if (stopping_.load(std::memory_order_relaxed) ||
+        !connected_.load(std::memory_order_relaxed) || ioc_.stopped()) {
+        return false;
+    }
+
+    auto promise = std::make_shared<std::promise<bool>>();
+    auto future = promise->get_future();
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+
+    // Every ws_ access -- the read loop, this write, and doConnect()'s
+    // ws_.reset()/emplace() on reconnect -- must happen on ioc_'s single
+    // thread. Calling ws_->write() directly from the strategy thread raced
+    // with reconnects replacing ws_ and violated Beast's single-threaded
+    // stream access rule.
+    net::dispatch(ioc_, [this, payload = std::move(payload), promise, cancelled] {
+        bool ok = false;
+        if (!cancelled->load(std::memory_order_relaxed) &&
+            connected_.load(std::memory_order_relaxed) && ws_) {
+            try {
+                ws_->write(net::buffer(payload));
+                ok = true;
+            } catch (const std::exception& e) {
+                spdlog::error("[binance-exec] WebSocket write failed: {}", e.what());
+            }
+        }
+        try {
+            promise->set_value(ok);
+        } catch (const std::future_error&) {
+            // Caller gave up waiting; nothing to deliver.
+        }
+    });
+
+    // The I/O thread only runs non-blocking handlers, so this normally
+    // completes in microseconds. Bound the wait so a stopped/stalled
+    // io_context cannot hang the strategy thread forever.
+    if (future.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+        cancelled->store(true, std::memory_order_relaxed);
+        spdlog::error("[binance-exec] timed out waiting for I/O thread to send request");
+        return false;
+    }
+    return future.get();
+}
 
 void BinanceExecutionClient::run() {
     doConnect();
@@ -204,14 +251,16 @@ bool BinanceExecutionClient::placeMarketOrder(const std::string& client_order_id
          << R"("signature":")" << signature << R"("})"
          << "}";
 
-    try {
-        ws_->write(net::buffer(json.str()));
-        return true;
-    } catch (const std::exception& e) {
-        spdlog::error("[binance-exec] failed to send order.place for {}: {}", client_order_id,
-                      e.what());
-        return false;
+    if (writeOnIoThread(json.str())) return true;
+
+    // The request never went out; drop its correlation entry so the map
+    // doesn't accumulate stale entries for failed dispatches.
+    {
+        std::lock_guard lock(request_map_mutex_);
+        request_id_to_client_order_id_.erase(request_id);
     }
+    spdlog::error("[binance-exec] failed to send order.place for {}", client_order_id);
+    return false;
 }
 
 void BinanceExecutionClient::queryOrderStatusAsync(const std::string& client_order_id,

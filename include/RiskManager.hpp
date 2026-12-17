@@ -53,11 +53,11 @@ struct RiskLimits {
 // and current exposure, which keeps it easy to reason about and easy to
 // unit test in isolation (see tests/risk_manager_test.cpp).
 //
-// Thread-safety: approve()/onOrderOpened()/onOrderClosed()/onFillNotional()
-// are all mutex-protected and safe to call from any thread. In this
-// scaffold only ExecutionEngine's thread calls them, but the locking cost
-// is cheap relative to a network round trip so there's no reason to
-// weaken this later if that changes.
+// Thread-safety: approve()/onOrderOpened()/onFill()/onOrderClosed()/
+// adjustExposure() are all mutex-protected and safe to call from any
+// thread. In this scaffold only ExecutionEngine's thread calls them, but
+// the locking cost is cheap relative to a network round trip so there's no
+// reason to weaken this later if that changes.
 class RiskManager {
 public:
     explicit RiskManager(RiskLimits limits = {});
@@ -75,12 +75,33 @@ public:
     // than the limit allows.
     bool approve(double notional_usd, std::string* reject_reason = nullptr);
 
-    void onOrderOpened(const std::string& client_order_id, double notional_usd);
+    // Reserves `notional_usd` for this order. `requested_qty` is the order's
+    // requested quantity; it is used by onFill() to proportionally replace
+    // the reservation for filled quantity with the fill's actual notional.
+    // Callers that cannot supply a quantity (e.g. a flatten order, which is
+    // tracked at zero notional) may omit it.
+    void onOrderOpened(const std::string& client_order_id, double notional_usd,
+                       double requested_qty = 0.0);
+
+    // Replaces the reserved notional for the filled portion of an order
+    // with the fill's actual notional. This is how market-order slippage
+    // reaches the exposure ceiling while the order is still live: a fill
+    // worse than the price the order was approved at raises tracked
+    // exposure, and if that pushes exposure over the ceiling the kill
+    // switch trips.
+    void onFill(const std::string& client_order_id, double filled_qty_delta, double fill_price);
+
+    // Releases everything this order still has counted against exposure
+    // (the unfilled reservation plus the actual notional of any priced
+    // fills). Fills already converted their portion to actual notional in
+    // onFill(); this removes the order's complete remaining contribution
+    // exactly once.
     void onOrderClosed(const std::string& client_order_id, bool was_rejected);
 
-    // Adjusts tracked exposure when a fill's actual notional differs from
-    // the order's requested notional (partial fills, slippage on market
-    // orders). Safe to call multiple times as fills trickle in.
+    // Adjusts tracked exposure when an actual notional differs from what
+    // was reserved (partial fills, slippage). Safe to call multiple times.
+    // Prefer onFill() for normal order fills; this remains for explicit
+    // adjustments outside an order's lifecycle.
     void adjustExposure(double delta_usd);
 
     size_t openOrderCount() const;
@@ -97,8 +118,15 @@ private:
 
     RiskLimits limits_;
 
+    struct OpenOrder {
+        double reserved_notional = 0.0; // original approval basis per unit
+        double booked_notional = 0.0;   // this order's current exposure contribution
+        double requested_qty = 0.0;
+        double filled_qty = 0.0; // priced fills only; see onFill()
+    };
+
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, double> open_order_notional_;
+    std::unordered_map<std::string, OpenOrder> open_orders_;
     double exposure_usd_ = 0.0;
     size_t consecutive_rejects_ = 0;
 
